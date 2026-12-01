@@ -1,0 +1,9 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+!data/
+data/*
+!data/.gitkeep
+chroma/

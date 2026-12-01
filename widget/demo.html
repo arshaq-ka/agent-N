@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>YTI Founder Support Chat Demo</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        color: #183330;
+        background: #f3f8f7;
+        font: 16px/1.6 system-ui, sans-serif;
+      }
+      main {
+        max-width: 760px;
+        margin: 12vh auto;
+        padding: 32px;
+      }
+      h1 { color: #0b625f; }
+      code {
+        padding: 2px 5px;
+        border-radius: 4px;
+        background: #e2eeec;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Yenepoya Technology Incubator</h1>
+      <p>This page demonstrates the standalone founder-support chat widget.</p>
+      <p>
+        Configure its API base URL on the script's <code>data-api-url</code>
+        attribute. The API must allow this page's origin for cross-origin requests.
+      </p>
+    </main>
+    <script src="./chat.js" data-api-url="http://127.0.0.1:8000"></script>
+  </body>
+</html>
