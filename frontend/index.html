@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f8fa">
+    <title>YTI Startup Assistant</title>
+    <link rel="stylesheet" href="./style.css">
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <main class="chat-app">
+      <header class="app-header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">Y</div>
+          <div>
+            <h1>YTI Startup Assistant</h1>
+            <p>Ask which Yenepoya Technology Incubator program and facilities fit your idea</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span class="connection-status" id="connection-status" role="status" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="connection-label">Checking connection</span>
+          </span>
+          <button class="new-chat-button" id="new-chat" type="button" aria-label="Start a new chat">
+            New chat
+          </button>
+        </div>
+      </header>
+
+      <section
+        class="messages"
+        id="messages"
+        role="log"
+        aria-label="Conversation"
+        aria-live="polite"
+        aria-relevant="additions"
+      ></section>
+
+      <form class="composer" id="composer">
+        <label class="sr-only" for="message-input">Your message</label>
+        <div class="composer-row">
+          <textarea
+            id="message-input"
+            name="message"
+            rows="2"
+            maxlength="1000"
+            placeholder="Ask about programs, funding, or facilities..."
+            aria-label="Your message"
+            required
+          ></textarea>
+          <button id="send-button" type="submit" disabled aria-label="Send message">Send</button>
+        </div>
+        <div class="composer-footer">
+          <p class="privacy-note">Your details are shared with the YTI team only if you confirm.</p>
+          <span class="character-count" id="character-count" aria-live="polite">0 / 1000</span>
+        </div>
+      </form>
+    </main>
+  </body>
+</html>

@@ -156,15 +156,24 @@ def _search(
     collection = _get_collection(chroma_dir)
     if collection.count() == 0:
         return []
+    facility_query = bool(
+        re.search(
+            r"\b(facilit\w*|manufactur\w*|cleanrooms?|machines?|cnc|pcb|"
+            r"clinical trial|bioprint|micro[- ]fluid|laborator|workbench)\b",
+            query,
+            re.IGNORECASE,
+        )
+    )
+    requested = max(k * 3, k) if facility_query else k
     result = collection.query(
         query_texts=[query],
-        n_results=k,
+        n_results=min(requested, collection.count()),
         include=["documents", "metadatas", "distances"],
     )
     documents = result.get("documents", [[]])[0]
     metadatas = result.get("metadatas", [[]])[0]
     distances = result.get("distances", [[]])[0]
-    return [
+    matches = [
         {
             "text": text,
             "source_url": metadata.get("source_url", ""),
@@ -173,9 +182,57 @@ def _search(
         for text, metadata, distance in zip(documents, metadatas, distances)
         if text and metadata and distance is not None
     ]
+    if not facility_query:
+        return matches[:k]
+
+    deduplicated: list[dict[str, str | float]] = []
+    seen_urls: set[str] = set()
+    ordered_matches = matches
+    overview_page = "https://ytincubator.com/facilities.php"
+    asks_for_overview = bool(
+        re.search(
+            r"\b(?:what|which|list)\b.{0,40}\bfacilit(?:y|ies)\b",
+            query,
+            re.IGNORECASE,
+        )
+    )
+    if asks_for_overview:
+        try:
+            overview = collection.get(
+                where={"source_url": overview_page},
+                include=["documents", "metadatas"],
+            )
+            overview_documents = overview.get("documents", [])
+            overview_metadatas = overview.get("metadatas", [])
+            if overview_documents and overview_metadatas:
+                ordered_matches = [
+                    {
+                        "text": overview_documents[0],
+                        "source_url": str(
+                            overview_metadatas[0].get("source_url", overview_page)
+                        ),
+                        "distance": 0.0,
+                    }
+                ] + ordered_matches
+        except (TypeError, AttributeError):
+            pass
+    if overview_page in [str(match["source_url"]) for match in matches]:
+        ordered_matches = (
+            [next(match for match in matches if str(match["source_url"]) == overview_page)]
+            + [match for match in matches if str(match["source_url"]) != overview_page]
+        )
+    for match in ordered_matches:
+        source_url = str(match["source_url"])
+        if source_url and source_url in seen_urls:
+            continue
+        seen_urls.add(source_url)
+        deduplicated.append(match)
+        if len(deduplicated) == k:
+            break
+    return deduplicated
 
 
-def search(query: str, k: int = 4) -> list[dict[str, str | float]]:
+def search(query: str, k: int = 6) -> list[dict[str, str | float]]:
     """Return up to `k` matching passages with their source and distance."""
     return _search(query, k)
 

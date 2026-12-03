@@ -25,6 +25,14 @@ Copy-Item .env.example .env
 Create a Google AI Studio API key and set it as `GOOGLE_API_KEY`. `GEMINI_MODEL`
 is optional; it defaults to `gemini-2.5-flash`.
 
+## Switching models
+
+Set `LLM_PROVIDER=gemini` to use Google Gemini, or `LLM_PROVIDER=groq` to use
+Groq. Set `GOOGLE_API_KEY` for Gemini or `GROQ_API_KEY` for Groq; only the
+selected provider's key is required. `GEMINI_MODEL` and `GROQ_MODEL` select the
+provider's model, with `gemini-2.5-flash` and `llama-3.3-70b-versatile` as
+defaults.
+
 Set `LEAD_EMAIL_TO` to the team's lead-inbox address and `YTI_CONTACT_EMAIL` to
 the contact address used for fallback answers. `DRY_RUN=true` is the safe
 default and writes confirmed email messages to `data/outbox/` instead of sending
@@ -62,6 +70,18 @@ and startup summary are collected. `POST /leads/confirm` with
 use `confirmed:false` to decline.
 
 `GET /health` checks API liveness. Interactive API documentation is at `/docs`.
+
+## Running the frontend
+
+Start the API with `uvicorn app.main:app --reload` in one terminal. In a second
+terminal, serve the static frontend from the project root:
+
+```powershell
+python -m http.server 5500 --directory frontend
+```
+
+Open <http://localhost:5500>. The frontend talks to `http://localhost:8000`,
+which is allowed by the API's CORS configuration.
 
 ## Embed the chat widget
 

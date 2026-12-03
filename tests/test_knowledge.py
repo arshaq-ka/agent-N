@@ -106,3 +106,48 @@ def test_split_text_rejects_invalid_overlap():
     """Reject chunk settings that cannot advance through the text."""
     with pytest.raises(ValueError):
         knowledge.split_text("some text", chunk_size=10, overlap=10)
+
+
+def test_facility_search_deduplicates_by_source_page(monkeypatch: pytest.MonkeyPatch):
+    """Return separate facility pages instead of duplicate chunks from one page."""
+    class FacilityCollection:
+        def count(self):
+            return 4
+
+        def query(self, query_texts, n_results, include):
+            return {
+                "documents": [[
+                    "Cleanroom capacity",
+                    "Cleanroom equipment",
+                    "Clinical trial rooms",
+                    "PCB equipment",
+                ]],
+                "metadatas": [[
+                    {"source_url": "https://ytincubator.com/cleanrooms.php"},
+                    {"source_url": "https://ytincubator.com/cleanrooms.php"},
+                    {"source_url": "https://ytincubator.com/clinical-trial-facility.php"},
+                    {"source_url": "https://ytincubator.com/pcb-manufacturing-assembly.php"},
+                ]],
+                "distances": [[0.1, 0.2, 0.3, 0.4]],
+            }
+
+    class FacilityClient:
+        def __init__(self, path: str):
+            pass
+
+        def get_or_create_collection(self, name: str):
+            return FacilityCollection()
+
+    monkeypatch.setattr(knowledge, "PersistentClient", FacilityClient)
+    monkeypatch.setattr(knowledge, "load_dotenv", lambda: None)
+
+    results = knowledge.search(
+        "What manufacturing facilities do you have?",
+        k=6,
+    )
+
+    assert [result["source_url"] for result in results] == [
+        "https://ytincubator.com/cleanrooms.php",
+        "https://ytincubator.com/clinical-trial-facility.php",
+        "https://ytincubator.com/pcb-manufacturing-assembly.php",
+    ]

@@ -1,15 +1,42 @@
-"""Google Gemini model construction."""
+"""Switchable Gemini and Groq model construction."""
 
-from langchain_google_genai import ChatGoogleGenerativeAI
+from app.config import ALLOWED_LLM_PROVIDERS, get_settings
+from typing import Any
 
-from app.config import get_settings
 
-
-def get_llm() -> ChatGoogleGenerativeAI:
-    """Create the configured Gemini chat model without making an API call."""
+def get_llm():
+    """Create the selected provider's chat model without making an API call."""
     settings = get_settings()
-    return ChatGoogleGenerativeAI(
-        model=settings.gemini_model,
-        google_api_key=settings.google_api_key,
-        temperature=0.2,
+    provider = settings.llm_provider.strip().lower()
+
+    if provider == "gemini":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        return ChatGoogleGenerativeAI(
+            model=settings.gemini_model,
+            google_api_key=settings.google_api_key,
+            temperature=0.2,
+            max_retries=1,
+        )
+    if provider == "groq":
+        from langchain_groq import ChatGroq
+
+        return ChatGroq(
+            model=settings.groq_model,
+            api_key=settings.groq_api_key,
+            temperature=0.2,
+            max_retries=1,
+        )
+    raise ValueError(
+        "LLM_PROVIDER is invalid. Allowed values: "
+        + ", ".join(ALLOWED_LLM_PROVIDERS)
+        + "."
     )
+
+
+def get_structured_output(model: Any, schema: type) -> Any:
+    """Attach Pydantic structured output using the active provider method."""
+    settings = get_settings()
+    if settings.llm_provider.strip().lower() == "groq":
+        return model.with_structured_output(schema, method="json_schema")
+    return model.with_structured_output(schema)

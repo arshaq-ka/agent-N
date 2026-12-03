@@ -33,6 +33,9 @@ def make_lead() -> Lead:
         needs="Clinical validation",
         recommended_programs=["BIRAC ETA"],
         recommended_facilities=["Clinical Trial Facility"],
+        recommended_program_urls={
+            "BIRAC ETA": "https://ytincubator.com/ETA.php"
+        },
     )
 
 
@@ -63,6 +66,9 @@ def test_dry_run_writes_email_to_outbox_without_sending(
     assert "To: team@example.org" in content
     assert "Name: Ada Founder" in content
     assert "Startup summary: A diagnostic device startup." in content
+    assert "Subject: New founder inquiry: Ada Founder" in content
+    assert "From: yti-agent@localhost" in content
+    assert "https://ytincubator.com/ETA.php" in content
 
 
 def test_non_dry_run_sends_to_configured_lead_recipient(
@@ -101,3 +107,5 @@ def test_non_dry_run_sends_to_configured_lead_recipient(
     assert result == "Lead email sent successfully."
     assert len(sent_messages) == 1
     assert sent_messages[0]["To"] == "team@example.org"
+    assert sent_messages[0]["Subject"] == "New founder inquiry: Ada Founder"
+    assert sent_messages[0]["From"] == "sender@example.org"

@@ -1,23 +1,23 @@
 """Interactive command-line client for the YTI founder-support agent."""
 
+import re
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
-try:
-    from app.agent import run_chat
-except ImportError:
-    from app.agent import FounderAgent
-    from app.config import get_settings
+from app.agent import FounderAgent
+from app.config import get_settings
 
-    _agent: FounderAgent | None = None
+_agent: FounderAgent | None = None
 
-    def run_chat(session_id: str, message: str) -> str:
-        """Adapt the current agent method to the CLI function interface."""
-        global _agent
-        if _agent is None:
-            _agent = FounderAgent(get_settings())
-        return _agent.run_chat(session_id, message)
+
+def run_chat(session_id: str, message: str) -> str:
+    """Adapt the agent method to the CLI function interface."""
+    global _agent
+    if _agent is None:
+        _agent = FounderAgent(get_settings())
+    return _agent.run_chat(session_id, message)
 
 
 def main() -> None:
@@ -27,6 +27,7 @@ def main() -> None:
             message = input("You: ")
         except EOFError:
             break
+        message = re.sub(r"^\s*You:\s*", "", message, flags=re.IGNORECASE)
         if message.strip().lower() == "quit":
             break
         if not message.strip():
@@ -37,7 +38,11 @@ def main() -> None:
             print(f"YTI: {reply}")
         except Exception as exc:
             error = str(exc).strip() or type(exc).__name__
-            print(f"Error: {error}")
+            lower_error = error.lower()
+            if "429" in lower_error or "rate limit" in lower_error or "quota" in lower_error:
+                print("Rate limit reached, please wait a minute and try again")
+            else:
+                print(f"Error: {error}")
 
 
 if __name__ == "__main__":

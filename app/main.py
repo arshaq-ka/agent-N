@@ -1,6 +1,7 @@
 """FastAPI endpoints backed by the per-session LangGraph conversation."""
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent import FounderAgent
 from app.config import Settings, get_settings
@@ -12,6 +13,8 @@ from app.models import (
 )
 from app.tools import LeadMailer
 
+ALLOWED_ORIGINS = ["http://localhost:5500"]
+
 
 def create_app(
     settings: Settings | None = None,
@@ -20,6 +23,13 @@ def create_app(
 ) -> FastAPI:
     """Create the API with lazily configured services or injected test doubles."""
     app = FastAPI(title="YTI Founder Support Agent")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
     app.state.settings = settings
     app.state.agent = agent
     app.state.mailer = mailer
@@ -48,17 +58,35 @@ def create_app(
     @app.post("/chat", response_model=ChatResponse)
     def chat(request: ChatRequest) -> ChatResponse:
         """Run one user turn against the session's persistent graph state."""
-        agent_instance = get_agent()
-        reply = agent_instance.run_chat(request.session_id, request.message)
-        state = agent_instance.get_session_state(request.session_id)
-        pending = bool(state.get("confirmed") or state.get("awaiting_confirmation"))
-        return ChatResponse(reply=reply, pending_confirmation=pending)
+        try:
+            agent_instance = get_agent()
+            reply = agent_instance.run_chat(request.session_id, request.message)
+            state = agent_instance.get_session_state(request.session_id)
+            pending = bool(state.get("confirmed") or state.get("awaiting_confirmation"))
+            return ChatResponse(reply=reply, pending_confirmation=pending)
+        except Exception as exc:
+            text = str(exc).lower()
+            if "429" in text or "rate limit" in text or "quota" in text:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit reached, please wait a minute and try again",
+                ) from exc
+            raise
 
     @app.post("/leads/confirm", response_model=ConfirmationResponse)
     def confirm_lead(request: ConfirmationRequest) -> ConfirmationResponse:
         """Submit explicit consent or refusal through the conversation graph."""
-        agent_instance = get_agent()
-        state = agent_instance.get_session_state(request.session_id)
+        try:
+            agent_instance = get_agent()
+            state = agent_instance.get_session_state(request.session_id)
+        except Exception as exc:
+            text = str(exc).lower()
+            if "429" in text or "rate limit" in text or "quota" in text:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit reached, please wait a minute and try again",
+                ) from exc
+            raise
         if state.get("email_sent"):
             raise HTTPException(
                 status_code=409,
@@ -75,7 +103,16 @@ def create_app(
             if request.confirmed
             else "No, do not send my details."
         )
-        reply = agent_instance.run_chat(request.session_id, message)
+        try:
+            reply = agent_instance.run_chat(request.session_id, message)
+        except Exception as exc:
+            text = str(exc).lower()
+            if "429" in text or "rate limit" in text or "quota" in text:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit reached, please wait a minute and try again",
+                ) from exc
+            raise
         state = agent_instance.get_session_state(request.session_id)
         result = state.get("email_result")
         if isinstance(result, str) and result.startswith("Error sending lead email:"):

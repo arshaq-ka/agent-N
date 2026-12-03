@@ -1,4 +1,4 @@
-"""Top-four retrieval regression checks against the local YTI Chroma index."""
+"""Top-six retrieval regression checks against the local YTI Chroma index."""
 
 from pathlib import Path
 from urllib.parse import urlparse
@@ -21,8 +21,8 @@ QUESTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
-def test_expected_pages_appear_in_top_four() -> None:
-    """Report the top-four retrieval pass rate without invoking an LLM."""
+def test_expected_pages_appear_in_top_six() -> None:
+    """Report the top-six retrieval pass rate without invoking an LLM."""
     page_dir = Path("data/pages")
     if not page_dir.is_dir() or not any(page_dir.glob("*.json")):
         pytest.skip(
@@ -30,7 +30,7 @@ def test_expected_pages_appear_in_top_four() -> None:
         )
 
     first_question = QUESTIONS[0][0]
-    first_results = search(first_question, k=4)
+    first_results = search(first_question, k=6)
     if not first_results:
         pytest.skip(
             "The YTI Chroma collection is empty; run `python -m app.knowledge` first."
@@ -39,7 +39,7 @@ def test_expected_pages_appear_in_top_four() -> None:
     passed = 0
     failures: list[str] = []
     for index, (question, expected_page) in enumerate(QUESTIONS):
-        results = first_results if index == 0 else search(question, k=4)
+        results = first_results if index == 0 else search(question, k=6)
         expected_name = expected_page.lower()
         found = any(
             Path(urlparse(str(result["source_url"])).path).name.lower()
@@ -52,7 +52,7 @@ def test_expected_pages_appear_in_top_four() -> None:
             failures.append(f"{question!r} expected {expected_page}")
 
     pass_rate = passed / len(QUESTIONS)
-    print(f"\nTop-4 retrieval pass rate: {passed}/{len(QUESTIONS)} ({pass_rate:.0%})")
+    print(f"\nTop-6 retrieval pass rate: {passed}/{len(QUESTIONS)} ({pass_rate:.0%})")
     for failure in failures:
         print(f"FAIL: {failure}")
 

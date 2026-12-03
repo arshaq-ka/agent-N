@@ -33,6 +33,8 @@ class Lead(BaseModel):
     needs: str = ""
     recommended_programs: list[str] = Field(default_factory=list)
     recommended_facilities: list[str] = Field(default_factory=list)
+    recommended_program_urls: dict[str, str] = Field(default_factory=dict)
+    recommended_facility_urls: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("name", "startup_summary")
     @classmethod
@@ -46,17 +48,41 @@ class Lead(BaseModel):
 
 def _format_lead(lead: Lead) -> str:
     """Format lead fields as a readable email body."""
-    programs = ", ".join(lead.recommended_programs) or "Not specified"
-    facilities = ", ".join(lead.recommended_facilities) or "Not specified"
+    programs = (
+        "\n".join(
+            (
+                f"- {name}: {lead.recommended_program_urls.get(name, '')}"
+                if lead.recommended_program_urls.get(name)
+                else f"- {name}"
+            )
+            for name in lead.recommended_programs
+        )
+        or "None recommended yet"
+    )
+    facilities = (
+        "\n".join(
+            (
+                f"- {name}: {lead.recommended_facility_urls.get(name, '')}"
+                if lead.recommended_facility_urls.get(name)
+                else f"- {name}"
+            )
+            for name in lead.recommended_facilities
+        )
+        or "None recommended yet"
+    )
+    stage = lead.stage.strip().lower() if lead.stage.strip() else "unknown"
+    needs = lead.needs.strip() if lead.needs.strip() else "None stated"
     return (
         "New founder inquiry for Yenepoya Technology Incubator\n\n"
         f"Name: {lead.name}\n"
         f"Email: {lead.email}\n"
         f"Startup summary: {lead.startup_summary}\n"
-        f"Stage: {lead.stage or 'Not specified'}\n"
-        f"Needs: {lead.needs or 'Not specified'}\n"
-        f"Recommended programs: {programs}\n"
-        f"Recommended facilities: {facilities}\n"
+        f"Stage: {stage}\n"
+        f"Needs: {needs}\n"
+        "Recommended programs:\n"
+        f"{programs}\n"
+        "Recommended facilities:\n"
+        f"{facilities}\n"
     )
 
 
@@ -75,8 +101,12 @@ def _send_with_settings(lead: Lead, settings: Settings) -> str:
         return "Error sending lead email: name, email, and startup summary are required."
 
     message = EmailMessage()
-    message["Subject"] = "New founder inquiry - Yenepoya Technology Incubator"
-    message["From"] = settings.smtp_user
+    message["Subject"] = f"New founder inquiry: {lead.name}"
+    message["From"] = (
+        "yti-agent@localhost"
+        if settings.dry_run
+        else (getattr(settings, "from_email", "") or settings.smtp_user)
+    )
     message["To"] = str(settings.lead_email_to)
     message.set_content(_format_lead(lead))
 
