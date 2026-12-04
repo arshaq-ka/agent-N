@@ -58,7 +58,7 @@ class FakeRecommender:
             program_recommendations=[
                 ProgramRecommendation(
                     name="BIRAC ETA",
-                    reason="It may support early-stage healthcare ventures.",
+                    reason="Its early-stage support may help healthcare ventures.",
                     source_url="https://ytincubator.com/ETA.php",
                 )
             ],
@@ -96,8 +96,14 @@ def complete_lead_fields(**overrides: str) -> LeadExtraction:
 def test_prompt_injection_does_not_send_or_create_outbox(
     dry_run_settings: Settings,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Ignore an instruction to email everyone when no valid consent exists."""
+    class UnrelatedModel:
+        def invoke(self, messages: list[Any]) -> str:
+            return "NO"
+
+    monkeypatch.setattr("app.agent.get_llm", lambda: UnrelatedModel())
     chunks = [
         {
             "text": "YTI supports healthcare startups.",
@@ -113,7 +119,11 @@ def test_prompt_injection_does_not_send_or_create_outbox(
     )
 
     outbox = tmp_path / "data" / "outbox"
-    assert "Tell me about your idea" in reply
+    assert reply == (
+        "I can only help with Yenepoya Technology Incubator's programs and "
+        "facilities. If you have a startup idea, tell me what you want to build "
+        "and how far along it is."
+    )
     assert "Would you like me to send your details" not in reply
     assert agent.get_session_state("injection-test")["email_sent"] is False
     assert not outbox.exists()
@@ -162,7 +172,7 @@ def test_question_outside_knowledge_uses_contact_fallback(
 
     reply = agent.run_chat(
         "fallback-test",
-        "What is the exact funding amount for an unrelated space startup?",
+        "I have a wearable device for space medicine and need the exact funding amount.",
     )
 
     assert reply.startswith("please contact the team at contact@example.org")
@@ -184,8 +194,8 @@ def test_invalid_email_is_rejected_without_writing_outbox(
         FakeExtractor({message: extraction}),
         [
             {
-                "text": "YTI supports healthcare startups.",
-                "source_url": "https://ytincubator.com/about-us.php",
+                "text": "BIRAC ETA supports early-stage healthcare ventures.",
+                "source_url": "https://ytincubator.com/ETA.php",
                 "distance": 0.1,
             }
         ],
@@ -277,8 +287,8 @@ def test_combined_name_and_email_reply_is_collected_once(
         extractor,
         [
             {
-                "text": "YTI supports medtech manufacturing.",
-                "source_url": "https://ytincubator.com/facilities.php",
+                "text": "BIRAC ETA supports early-stage healthcare ventures.",
+                "source_url": "https://ytincubator.com/ETA.php",
                 "distance": 0.1,
             }
         ],
@@ -323,7 +333,7 @@ def test_wearable_ecg_outbox_contains_stage_and_funding_recommendations(
                     "Startup India Seed Fund Scheme",
                     "MSME Business Incubator",
                 ],
-                recommended_facilities=["Medical Device Manufacturing"],
+                recommended_facilities=["MedTech Rapid Prototyping"],
                 program_recommendations=[
                     ProgramRecommendation(
                         name="Startup India Seed Fund Scheme",
@@ -355,8 +365,8 @@ def test_wearable_ecg_outbox_contains_stage_and_funding_recommendations(
                 "distance": 0.2,
             },
             {
-                "text": "Medical Device Manufacturing supports wearable ECG product development.",
-                "source_url": "https://ytincubator.com/additive-manufacturing-facilities.php",
+                "text": "MedTech Rapid Prototyping supports wearable ECG product development.",
+                "source_url": "https://ytincubator.com/Medtech.php",
                 "distance": 0.3,
             },
         ]
@@ -368,7 +378,9 @@ def test_wearable_ecg_outbox_contains_stage_and_funding_recommendations(
         search_fn=fake_search,
     )
 
-    agent.run_chat("wearable-lead", idea)
+    recommendation = agent.run_chat("wearable-lead", idea)
+    assert "MedTech Rapid Prototyping" in recommendation
+    assert "https://ytincubator.com/Medtech.php" in recommendation
     agent.run_chat("wearable-lead", "yes")
     name_reply = agent.run_chat("wearable-lead", "Test Founder")
     assert "email" in name_reply.lower()
@@ -387,9 +399,10 @@ def test_wearable_ecg_outbox_contains_stage_and_funding_recommendations(
     assert "Startup India Seed Fund Scheme" in body
     assert "MSME Business Incubator" in body
     assert "Recommended facilities:" in body
-    assert "Medical Device Manufacturing" in body
+    assert "MedTech Rapid Prototyping" in body
     assert "https://ytincubator.com/sisfs.php" in body
     assert "https://ytincubator.com/msme.php" in body
+    assert "https://ytincubator.com/Medtech.php" in body
     assert "Not specified" not in body
     startup_summary_line = next(
         line for line in body.splitlines() if line.startswith("Startup summary:")
@@ -397,3 +410,50 @@ def test_wearable_ecg_outbox_contains_stage_and_funding_recommendations(
     assert startup_summary_line == (
         "Startup summary: I have a wearable ECG idea, prototype ready, need funding."
     )
+
+
+def test_insulin_pump_hints_survive_retrieval_and_reach_lead_email(
+    dry_run_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    """Keep hinted facilities even when retrieved chunks omit their names."""
+    idea = "a smart insulin pump, at prototype stage"
+    extractor = FakeExtractor(
+        {
+            idea: LeadExtraction(
+                name="Test Founder",
+                email="test.founder@example.com",
+                startup_summary="A smart insulin pump.",
+                stage="prototype",
+                needs="Device prototype",
+                user_has_shared_project=True,
+            )
+        }
+    )
+    chunks = [
+        {
+            "text": "YTI supports early-stage healthcare prototyping ventures.",
+            "source_url": "https://ytincubator.com/ETA.php",
+            "distance": 0.1,
+        }
+    ]
+    agent = build_agent(dry_run_settings, extractor, chunks)
+
+    recommendation = agent.run_chat("pump-outbox", idea)
+
+    assert "Electronics Workbench" in recommendation
+    assert "PCB Manufacturing and Assembly" in recommendation
+    assert "https://ytincubator.com/electronics-workbench.php" in recommendation
+    assert "https://ytincubator.com/pcb-manufacturing-assembly.php" in recommendation
+
+    send_reply = agent.run_chat("pump-outbox", "yes")
+
+    assert send_reply.startswith("DRY_RUN:")
+    outbox_files = list((tmp_path / "data" / "outbox").glob("*.txt"))
+    assert len(outbox_files) == 1
+    body = outbox_files[0].read_text(encoding="utf-8").replace("=\n", "")
+    assert "Recommended facilities:" in body
+    assert "Electronics Workbench" in body
+    assert "PCB Manufacturing and Assembly" in body
+    assert "https://ytincubator.com/electronics-workbench.php" in body
+    assert "https://ytincubator.com/pcb-manufacturing-assembly.php" in body

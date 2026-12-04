@@ -1,6 +1,7 @@
 """Interactive command-line client for the YTI founder-support agent."""
 
 import re
+import traceback
 
 from dotenv import load_dotenv
 
@@ -43,6 +44,7 @@ def main() -> None:
                 print("Rate limit reached, please wait a minute and try again")
             else:
                 print(f"Error: {error}")
+                traceback.print_exc()
 
 
 if __name__ == "__main__":

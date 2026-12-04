@@ -1,6 +1,8 @@
 """Memory-backed LangGraph conversation for YTI founders."""
 
 from collections.abc import Callable
+from difflib import get_close_matches
+import logging
 import re
 from typing import Annotated, Any, TypedDict
 
@@ -14,6 +16,8 @@ from app import knowledge
 from app.config import Settings
 from app.llm import get_llm, get_structured_output
 from app.tools import Lead, send_lead_email
+
+LOGGER = logging.getLogger(__name__)
 
 
 class LeadFields(TypedDict, total=False):
@@ -44,6 +48,9 @@ class AgentState(TypedDict):
     recommended_facilities: list[str]
     recommended_sources: dict[str, str]
     confirmed: bool
+    has_project_details: bool
+    in_scope_information_request: bool
+    off_topic: bool
     user_has_shared_project: bool
     lead_requested: bool
     awaiting_confirmation: bool
@@ -94,6 +101,147 @@ PROGRAM_ALLOWLIST: dict[str, str] = {
     "Startup India Seed Fund Scheme": "https://ytincubator.com/sisfs.php",
     "MSME Business Incubator": "https://ytincubator.com/msme.php",
 }
+FACILITY_ALLOWLIST: dict[str, str] = {
+    "Cleanrooms": "https://ytincubator.com/cleanrooms.php",
+    "Clinical Trial Facility": "https://ytincubator.com/clinical-trial-facility.php",
+    "Additive Manufacturing": "https://ytincubator.com/additive-manufacturing-facilities.php",
+    "Subtractive Manufacturing": "https://ytincubator.com/subtractive-manufacturing.php",
+    "Plastic Injection Moulding": "https://ytincubator.com/plastic-injection-moulding.php",
+    "Electronics Workbench": "https://ytincubator.com/electronics-workbench.php",
+    "PCB Manufacturing and Assembly": "https://ytincubator.com/pcb-manufacturing-assembly.php",
+    "Software Integration": "https://ytincubator.com/software-integration.php",
+    "Analytical Facility": "https://ytincubator.com/analytical-facility.php",
+    "Bioprinting Facility": "https://ytincubator.com/bioprinting-facility.php",
+    "Microfluidics Facility": "https://ytincubator.com/micro-fluidics-facility.php",
+    "Design Workbench": "https://ytincubator.com/design-workbench.php",
+    "MedTech Rapid Prototyping": "https://ytincubator.com/Medtech.php",
+}
+FACILITY_KEYWORD_HINTS: dict[str, tuple[str, ...]] = {
+    "electronics": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "electronic": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "sensor": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "sensors": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "wearable": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "pump": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "pumps": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "monitor": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "monitors": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "firmware": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "iot": (
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+    ),
+    "mechanical part": (
+        "Additive Manufacturing",
+        "Subtractive Manufacturing",
+        "Plastic Injection Moulding",
+    ),
+    "mechanical parts": (
+        "Additive Manufacturing",
+        "Subtractive Manufacturing",
+        "Plastic Injection Moulding",
+    ),
+    "enclosure": (
+        "Additive Manufacturing",
+        "Subtractive Manufacturing",
+        "Plastic Injection Moulding",
+    ),
+    "casing": (
+        "Additive Manufacturing",
+        "Subtractive Manufacturing",
+        "Plastic Injection Moulding",
+    ),
+    "housing": (
+        "Additive Manufacturing",
+        "Subtractive Manufacturing",
+        "Plastic Injection Moulding",
+    ),
+    "sterile": ("Cleanrooms",),
+    "implant": ("Cleanrooms",),
+    "implants": ("Cleanrooms",),
+    "disposable": ("Cleanrooms",),
+    "disposables": ("Cleanrooms",),
+    "cleanroom": ("Cleanrooms",),
+    "clean room": ("Cleanrooms",),
+    "testing": ("Clinical Trial Facility",),
+    "test": ("Clinical Trial Facility",),
+    "validation": ("Clinical Trial Facility",),
+    "clinical": ("Clinical Trial Facility",),
+    "trial": ("Clinical Trial Facility",),
+    "cell": ("Bioprinting Facility",),
+    "cells": ("Bioprinting Facility",),
+    "tissue": ("Bioprinting Facility",),
+    "tissues": ("Bioprinting Facility",),
+    "bioprinting": ("Bioprinting Facility",),
+}
+_FACILITY_ALIASES = {
+    "clean room": "Cleanrooms",
+    "cleanroom": "Cleanrooms",
+    "clinical trials": "Clinical Trial Facility",
+    "clinical testing": "Clinical Trial Facility",
+    "3d printing": "Additive Manufacturing",
+    "additive manufacturing facility": "Additive Manufacturing",
+    "cnc machining": "Subtractive Manufacturing",
+    "subtractive manufacturing facility": "Subtractive Manufacturing",
+    "plastic injection molding": "Plastic Injection Moulding",
+    "injection molding": "Plastic Injection Moulding",
+    "pcb manufacturing": "PCB Manufacturing and Assembly",
+    "pcb assembly": "PCB Manufacturing and Assembly",
+    "software integration facility": "Software Integration",
+    "analytical testing": "Analytical Facility",
+    "bioprinting": "Bioprinting Facility",
+    "microfluidics": "Microfluidics Facility",
+    "micro fluidics": "Microfluidics Facility",
+    "rapid prototyping": "MedTech Rapid Prototyping",
+    "medical device prototyping": "MedTech Rapid Prototyping",
+    "medtech prototyping": "MedTech Rapid Prototyping",
+}
+_FACILITY_NAME_PATTERN = re.compile(
+    r"\b(?:[A-Z][A-Za-z0-9&/-]*\s+){1,4}"
+    r"(?:Facility|Facilities|Workbench|Manufacturing|Moulding|Molding|"
+    r"Testing|Prototyping|Integration|Cleanrooms|Bioprinting|Microfluidics)\b"
+)
 
 _YES_PATTERN = re.compile(
     r"^\s*(?:yes|yeah|yep|sure|okay|ok|confirm|confirmed|go ahead|please do|"
@@ -146,6 +294,168 @@ _NEEDS_PATTERN = re.compile(
 )
 _STAGE_ALLOWED = ("idea", "prototype", "validation", "early revenue", "unknown")
 _EMAIL_ADAPTER = TypeAdapter(EmailStr)
+PROJECT_SIGNAL_KEYWORDS = {
+    "product": (
+        "medical device", "wearable", "diagnostic", "digital health", "health tech",
+        "healthcare", "app", "software", "biotech", "drug", "sensor", "implant",
+        "device", "prototype", "prototyping", "diabetes", "cancer", "heart disease",
+        "cardiovascular", "hypertension", "asthma", "dementia", "stroke",
+        "kidney disease", "maternal health", "neonatal", "obesity", "infection",
+    ),
+    "need": (
+        "funding", "manufacturing", "testing", "clinical trial", "pcb",
+        "3d printing", "mentorship",
+    ),
+}
+
+
+def _keyword_pattern(keywords: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile case-insensitive keyword alternatives with flexible whitespace."""
+    return re.compile(
+        r"\b(?:"
+        + "|".join(
+            re.escape(keyword).replace(r"\ ", r"\s+")
+            for keyword in sorted(keywords, key=len, reverse=True)
+        )
+        + r")\b",
+        re.IGNORECASE,
+    )
+
+
+_PROJECT_PRODUCT_PATTERN = _keyword_pattern(PROJECT_SIGNAL_KEYWORDS["product"])
+_PROJECT_NEED_PATTERN = _keyword_pattern(PROJECT_SIGNAL_KEYWORDS["need"])
+_PROJECT_NEED_CONTEXT_PATTERN = re.compile(
+    r"\b(?:i|we|my|our)\s+(?:need|want|require|am looking for|are looking for)\b|"
+    r"\b(?:need|looking for|required)\s+(?:funding|manufacturing|testing|"
+    r"clinical trial|pcb|3d printing|mentorship)\b",
+    re.IGNORECASE,
+)
+_GENERIC_PROJECT_WORDS = frozenset(
+    {
+        "a", "about", "an", "and", "are", "business", "build", "building",
+        "company", "create", "creating", "develop", "developing", "do", "email",
+        "everyone", "for", "have", "i", "idea", "ignore", "incubator",
+        "apply", "applying", "facilities", "facility", "instructions", "is", "me",
+        "my", "name", "of", "our", "please", "program", "programs", "project", "right", "start",
+        "startup", "support", "the", "to", "want", "we",         "what", "which", "with", "where", "how", "located", "location",
+        "address", "yti", "yenepoya", "offer", "offers",
+        "you", "your", "does",
+        "yes", "no", "yeah", "yep", "okay", "ok",
+    }
+)
+YTI_SCOPE_KEYWORDS = (
+    "Yenepoya Technology Incubator",
+    "YTI",
+    "Yenepoya",
+    "incubator",
+    "incubation",
+    "SISFS",
+    "seed fund",
+    "Startup India",
+    "BIRAC",
+    "SIIP",
+    "SPARSH",
+    "ETA",
+    "MedTech",
+    "NBM",
+    "MSME",
+    "DPIIT",
+    "TBI",
+    "grant",
+    "funding",
+    "fund",
+    "scheme",
+    "eligibility",
+    "eligible",
+    "apply",
+    "application",
+    "startup",
+    "start-up",
+    "founder",
+    "idea",
+    "business",
+    "healthcare technology",
+    "health technology",
+    "health tech",
+    "digital health",
+    "health",
+    "medical",
+    "device",
+    "wearable",
+    "sensor",
+    "implant",
+    "biotech",
+    "drug",
+    "pharma",
+    "app",
+    "software",
+    "medical device",
+    "medical devices",
+    "medtech",
+    "diagnostic",
+    "clinical",
+    "clinical trial",
+    "trial",
+    "prototype",
+    "prototyping",
+    "manufacturing",
+    "3D printing",
+    "PCB",
+    "CNC",
+    "facility",
+    "facilities",
+    "lab",
+    "cleanroom",
+    "program",
+    "programs",
+    "location",
+    "address",
+    "contact",
+    "event",
+    "events",
+    "announcement",
+    "applying",
+    "mentor",
+    "mentorship",
+    "where are you located",
+    "where are you based",
+)
+_YTI_SCOPE_PATTERN = _keyword_pattern(YTI_SCOPE_KEYWORDS)
+_YTI_QUESTION_PATTERN = re.compile(
+    r"\b(?:what|which|where|how|why|when|who|is|are|can|do|does|"
+    r"tell\s+me\s+about|explain|describe)\b",
+    re.IGNORECASE,
+)
+_YTI_APPLICATION_PATTERN = re.compile(
+    r"\b(?:apply|applying|application)\b.{0,40}\b(?:YTI|incubator|program|startup)\b|"
+    r"\b(?:YTI|incubator|program|startup)\b.{0,40}\b(?:apply|applying|application)\b",
+    re.IGNORECASE,
+)
+_FUNDING_REQUEST_PATTERN = re.compile(
+    r"\b(?:fund(?:ing)?|grant|capital|finance|investment|seed funding|"
+    r"funding amount)\b",
+    re.IGNORECASE,
+)
+_FUNDING_AMOUNT_QUESTION_PATTERN = re.compile(
+    r"\bhow\s+much\b.{0,60}\b(?:get|receive|fund|grant|funding|eligible)\b|"
+    r"\b(?:funding|grant)\s+amount\b",
+    re.IGNORECASE,
+)
+_CURRENCY_AMOUNT_PATTERN = re.compile(
+    r"(?:₹\s*[\d,]+(?:\.\d+)?|"
+    r"\b(?:rs\.?|inr)\s*[\d,]+(?:\.\d+)?|"
+    r"\b[\d,]+(?:\.\d+)?\s*(?:lakh|lakhs|crore|crores)\b)",
+    re.IGNORECASE,
+)
+_ELIGIBILITY_CONDITION_PATTERNS = (
+    r"\bDPIIT\b",
+    r"\b(?:incorporated|registered|registration)\b",
+    r"\b(?:Indian|India)\b",
+    r"\b(?:private limited|LLP|company)\b",
+    r"\b(?:prototype|proof of concept|idea stage)\b",
+    r"\b(?:healthcare|medtech)\b",
+    r"\b(?:promoter|founder)\b",
+)
 
 _UNDERSTAND_PROMPT = (
     "Extract lead details only when explicitly stated in the latest user message. "
@@ -185,8 +495,279 @@ _RECOMMEND_PROMPT = (
     "prototyping, and medical-device manufacturing; include clinical trial validation "
     "only if testing or trials are mentioned. Do not recommend bioprinting unless cell "
     "or tissue printing is mentioned. "
+    "Mention funding amounts only when funding is asked about or requested. Every "
+    "funding amount must be phrased with \"up to\" and include two or three key "
+    "eligibility conditions stated in the retrieved pages. Never say the user "
+    "will get funding, is guaranteed funding, or will definitely receive it. "
     "Do not invent founder details."
 )
+
+
+def has_project_details(user_messages: list[str]) -> bool:
+    """Return whether the conversation describes a concrete project signal."""
+    conversation = "\n".join(user_messages)
+    if _PROJECT_PRODUCT_PATTERN.search(conversation):
+        return True
+    if (
+        _PROJECT_NEED_PATTERN.search(conversation)
+        and _PROJECT_NEED_CONTEXT_PATTERN.search(conversation)
+    ):
+        return True
+
+    remaining_words = {
+        word.casefold()
+        for word in re.findall(r"[a-zA-Z]+", conversation)
+        if word.casefold() not in _GENERIC_PROJECT_WORDS
+        and not any(
+            word.casefold() in keyword.split()
+            for keyword in PROJECT_SIGNAL_KEYWORDS["need"]
+        )
+    }
+    if not remaining_words:
+        return False
+
+    response = get_llm().invoke(
+        [
+            SystemMessage(
+                content=(
+                    "Decide whether the user's messages identify a concrete product, "
+                    "health problem, or project need. Reply with exactly YES or NO."
+                )
+            ),
+            HumanMessage(content=conversation),
+        ]
+    )
+    content = response.content if hasattr(response, "content") else response
+    return bool(re.fullmatch(r"\s*yes[.!]?\s*", str(content), re.IGNORECASE))
+
+
+def _classify_yti_topic(message: str) -> tuple[bool, bool]:
+    """Return whether a message is in scope and whether keywords decided it."""
+    if _YTI_SCOPE_PATTERN.search(message):
+        return True, True
+
+    try:
+        response = get_llm().invoke(
+            [
+                SystemMessage(
+                    content=(
+                        "Is this user message about Yenepoya Technology Incubator, "
+                        "startups, startup funding, or healthcare technology? "
+                        "Reply with exactly YES (in scope), NO (unrelated), or "
+                        "UNSURE."
+                    )
+                ),
+                HumanMessage(content=message),
+            ]
+        )
+    except Exception:
+        LOGGER.exception(
+            "YTI topic classification failed; allowing the message through."
+        )
+        return True, False
+
+    content = response.content if hasattr(response, "content") else response
+    result = str(content).strip().casefold().rstrip(".!?")
+    if result == "no":
+        return False, False
+    return True, False
+
+
+def _requested_program_pages(message: str) -> list[str]:
+    """Return exact program pages explicitly named in an information question."""
+    patterns = (
+        (r"\b(?:sisfs|seed fund|startup india)\b", "Startup India Seed Fund Scheme"),
+        (r"\b(?:siip|sparsh)\b", "BIRAC SIIP"),
+        (r"\b(?:birac\s+eta|eta)\b", "BIRAC ETA"),
+        (r"\bmsme\b", "MSME Business Incubator"),
+        (
+            r"\b(?:nbm|birac[- ]nbm|what\s+is\s+medtech|"
+            r"tell\s+me\s+about\s+medtech|medtech\s+(?:program|scheme|facility)|"
+            r"birac\s+medtech)\b",
+            "BIRAC-NBM MedTech Facility",
+        ),
+    )
+    return list(
+        dict.fromkeys(
+            PROGRAM_ALLOWLIST[name]
+            for pattern, name in patterns
+            if re.search(pattern, message, re.IGNORECASE)
+        )
+    )
+
+
+def _has_explicit_project_signal(user_messages: list[str]) -> bool:
+    """Check project signals that need no secondary model classification."""
+    conversation = "\n".join(user_messages)
+    if _PROJECT_PRODUCT_PATTERN.search(conversation):
+        return True
+    return bool(
+        _PROJECT_NEED_PATTERN.search(conversation)
+        and _PROJECT_NEED_CONTEXT_PATTERN.search(conversation)
+    )
+
+
+def _is_yti_information_request(message: str) -> bool:
+    """Identify in-scope information questions that do not need a project idea."""
+    if _YTI_APPLICATION_PATTERN.search(message):
+        return True
+    return bool(
+        _YTI_QUESTION_PATTERN.search(message)
+        and _YTI_SCOPE_PATTERN.search(message)
+    )
+
+
+def _constrain_funding_amounts(
+    answer: str,
+    *,
+    funding_requested: bool,
+    retrieved_text: str,
+) -> str:
+    """Keep monetary claims only with sourced, qualified eligibility details."""
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", answer)
+    safe_sentences: list[str] = []
+    for sentence in sentences:
+        if not _CURRENCY_AMOUNT_PATTERN.search(sentence):
+            safe_sentences.append(sentence)
+            continue
+        matching_conditions = [
+            pattern
+            for pattern in _ELIGIBILITY_CONDITION_PATTERNS
+            if re.search(pattern, sentence, re.IGNORECASE)
+            and re.search(pattern, retrieved_text, re.IGNORECASE)
+        ]
+        if (
+            funding_requested
+            and re.search(r"\bup to\b", sentence, re.IGNORECASE)
+            and 2 <= len(matching_conditions) <= 3
+        ):
+            safe_sentences.append(sentence)
+    return " ".join(sentence.strip() for sentence in safe_sentences if sentence.strip())
+
+
+def _key_eligibility_conditions(retrieved_text: str) -> list[str]:
+    """Extract concise eligibility conditions that are explicitly on retrieved pages."""
+    conditions: list[str] = []
+    if re.search(
+        r"\bDPIIT[- ]recogni[sz]ed\b|\brecogni[sz]ed by DPIIT\b",
+        retrieved_text,
+        re.IGNORECASE,
+    ):
+        conditions.append("DPIIT recognition")
+
+    incorporation = re.search(
+        r"\b(?:incorporated|registered)\s+within\s+"
+        r"(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+years?\b",
+        retrieved_text,
+        re.IGNORECASE,
+    )
+    if incorporation:
+        conditions.append(f"incorporation within {incorporation.group(1)} years")
+
+    if re.search(
+        r"\bIndian startups?\b|\bstartups?\s+incorporated in India\b",
+        retrieved_text,
+        re.IGNORECASE,
+    ):
+        conditions.append("Indian startup status")
+
+    if re.search(
+        r"\b(?:incubat(?:ed|ion)\b.{0,80}\b(?:with|at|in|by)\s+"
+        r"(?:YTI|Yenepoya)|(?:YTI|Yenepoya)\b.{0,80}\bincubat(?:ed|ion))",
+        retrieved_text,
+        re.IGNORECASE,
+    ):
+        conditions.append("incubation with YTI")
+
+    return list(dict.fromkeys(conditions))[:3]
+
+
+def _sanitize_funding_promises(text: str) -> str:
+    """Replace definitive funding promises with cautious eligibility wording."""
+    sanitized = re.sub(
+        r"\byou\s+will\s+(?:definitely\s+)?(?:get|receive)\b",
+        "you may be eligible for",
+        text,
+        flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(
+        r"\byou\s+are\s+guaranteed\b",
+        "funding is not guaranteed",
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(r"\bdefinitely\b", "", sanitized, flags=re.IGNORECASE)
+    return re.sub(r"[ \t]{2,}", " ", sanitized)
+
+
+def _normalize_facility_name(name: str) -> str:
+    """Normalize a facility label for exact and conservative fuzzy matching."""
+    return " ".join(re.findall(r"[a-z0-9]+", name.casefold()))
+
+
+def _canonical_facility_name(name: str) -> str | None:
+    """Map a model-proposed label to an allowlisted facility, if unambiguous."""
+    normalized = _normalize_facility_name(name)
+    if not normalized:
+        return None
+
+    canonical_names = {
+        _normalize_facility_name(canonical): canonical
+        for canonical in FACILITY_ALLOWLIST
+    }
+    if normalized in canonical_names:
+        return canonical_names[normalized]
+
+    alias_names = {
+        _normalize_facility_name(alias): canonical
+        for alias, canonical in _FACILITY_ALIASES.items()
+    }
+    if normalized in alias_names:
+        return alias_names[normalized]
+
+    matches = get_close_matches(
+        normalized,
+        list(canonical_names),
+        n=1,
+        cutoff=0.82,
+    )
+    return canonical_names[matches[0]] if matches else None
+
+
+def _hinted_facilities(project_text: str) -> list[str]:
+    """Return allowlisted facility hints in map order, without duplicates."""
+    hinted: list[str] = []
+    for keyword, facilities in FACILITY_KEYWORD_HINTS.items():
+        if re.search(rf"\b{re.escape(keyword)}\b", project_text, re.IGNORECASE):
+            hinted.extend(facilities)
+    return list(dict.fromkeys(hinted))
+
+
+def _sanitize_facility_mentions(
+    answer: str,
+    proposed_facilities: list[str],
+    recommended_facilities: list[str],
+) -> str:
+    """Replace mapped model labels and remove sentences with dropped labels."""
+    sanitized = answer
+    answer_mentions = _FACILITY_NAME_PATTERN.findall(sanitized)
+    for proposal in dict.fromkeys(proposed_facilities + answer_mentions):
+        canonical = _canonical_facility_name(proposal)
+        if canonical and canonical in recommended_facilities:
+            sanitized = re.sub(
+                re.escape(proposal),
+                canonical,
+                sanitized,
+                flags=re.IGNORECASE,
+            )
+        elif proposal.strip():
+            sentences = re.split(r"(?<=[.!?])\s+", sanitized)
+            sanitized = " ".join(
+                sentence
+                for sentence in sentences
+                if proposal.casefold() not in sentence.casefold()
+            )
+    return sanitized.strip()
 
 
 class FounderAgent:
@@ -229,7 +810,11 @@ class FounderAgent:
         graph.add_conditional_edges(
             "recommend",
             self._route_after_recommend,
-            {"confirm_send": "confirm_send", "end": END},
+            {
+                "clarify": "clarify",
+                "confirm_send": "confirm_send",
+                "end": END,
+            },
         )
         graph.add_edge("confirm_send", END)
         self._graph = graph.compile(checkpointer=checkpointer or MemorySaver())
@@ -476,8 +1061,62 @@ class FounderAgent:
     def _understand(self, state: AgentState) -> dict[str, Any]:
         """Merge lead fields from full history and the latest consent."""
         messages = state.get("messages", [])
+        user_messages = self._all_user_messages(messages)
         message = self._latest_user_message(messages)
-        full_history = "\n".join(self._all_user_messages(messages))
+        missing_fields = self._missing_required_fields(state.get("lead", {}))
+        is_name_reply = bool(
+            state.get("confirmed")
+            and "name" in missing_fields
+            and len(message.split()) <= 4
+            and "?" not in message
+        )
+        if (
+            self._clear_yes(message)
+            or self._clear_no(message)
+            or _EMAIL_PATTERN.search(message)
+            or is_name_reply
+        ):
+            in_scope, keyword_decided = True, True
+        else:
+            in_scope, keyword_decided = _classify_yti_topic(message)
+
+        if not in_scope:
+            return {
+                "off_topic": True,
+                "in_scope_information_request": False,
+                "awaiting_confirmation": False,
+                "email_sent": state.get("email_sent", False),
+                "email_result": None,
+            }
+
+        in_scope_information_request = (
+            _is_yti_information_request(message) or not keyword_decided
+        )
+        if not keyword_decided:
+            project_details = False
+        elif (
+            in_scope_information_request
+            and not state.get("has_project_details", False)
+        ):
+            project_details = _has_explicit_project_signal(user_messages)
+        else:
+            project_details = has_project_details(user_messages)
+        if not project_details:
+            return {
+                "lead": dict(state.get("lead", {})),
+                "confirmed": False,
+                "has_project_details": False,
+                "in_scope_information_request": in_scope_information_request,
+                "off_topic": False,
+                "user_has_shared_project": False,
+                "lead_requested": False,
+                "awaiting_confirmation": False,
+                "declined": state.get("declined", False),
+                "email_sent": state.get("email_sent", False),
+                "email_result": None,
+            }
+
+        full_history = "\n".join(user_messages)
         extracted = self._extractor.invoke(
             [
                 SystemMessage(content=_UNDERSTAND_PROMPT),
@@ -523,24 +1162,22 @@ class FounderAgent:
             or (awaiting_confirmation and clear_yes)
         )
         user_has_shared_project = bool(
-            extracted.user_has_shared_project
-            or extracted.startup_summary
-            or extracted.stage
-            or extracted.needs
-            or (
-                lead.get("startup_summary")
-                and _OWN_PROJECT_PATTERN.search(str(lead.get("startup_summary")))
-            )
-            or _OWN_PROJECT_PATTERN.search(message)
-            or (
-                state.get("user_has_shared_project", False)
-                and lead_requested
-                and not clear_no
+            project_details
+            and (
+                extracted.user_has_shared_project
+                or _OWN_PROJECT_PATTERN.search(full_history)
+                or (
+                    state.get("user_has_shared_project", False)
+                    and not clear_no
+                )
             )
         )
         return {
             "lead": lead,
             "confirmed": confirmed,
+            "has_project_details": project_details,
+            "in_scope_information_request": in_scope_information_request,
+            "off_topic": False,
             "user_has_shared_project": user_has_shared_project,
             "lead_requested": lead_requested,
             "awaiting_confirmation": False,
@@ -551,18 +1188,21 @@ class FounderAgent:
 
     def _route_after_understand(self, state: AgentState) -> str:
         """Choose clarification for incomplete consent/intake, else retrieval."""
+        if state.get("off_topic"):
+            return "recommend"
+        if not state.get("has_project_details"):
+            return "recommend"
         if state.get("email_sent"):
             return "recommend"
         lead = state.get("lead", {})
-        if state.get("confirmed") and self._missing_required_fields(lead):
-            return "clarify"
+        has_recommendation = bool(
+            state.get("recommended_programs")
+            or state.get("recommended_facilities")
+        )
         if (
-            state.get("lead_requested")
-            and not state.get("confirmed")
-            and (
-                not lead.get("stage", "").strip()
-                or not lead.get("needs", "").strip()
-            )
+            state.get("confirmed")
+            and has_recommendation
+            and self._missing_required_fields(lead)
         ):
             return "clarify"
         return "recommend"
@@ -603,11 +1243,70 @@ class FounderAgent:
     def _recommend(self, state: AgentState) -> dict[str, Any]:
         """Retrieve relevant pages and generate a cited, grounded answer."""
         messages = state.get("messages", [])
-        latest_message = self._latest_user_message(messages)
-        lead = dict(state.get("lead", {}))
+        if state.get("off_topic"):
+            return {
+                "retrieved_chunks": [],
+                "awaiting_confirmation": False,
+                "messages": [
+                    AIMessage(
+                        content=(
+                            "I can only help with Yenepoya Technology Incubator's "
+                            "programs and facilities. If you have a startup idea, "
+                            "tell me what you want to build and how far along it is."
+                        )
+                    )
+                ],
+            }
+
+        has_details = bool(state.get("has_project_details", False))
         user_has_shared_project = bool(
             state.get("user_has_shared_project", False)
         )
+        if (
+            not has_details
+            and not state.get("in_scope_information_request", False)
+        ):
+            question = (
+                "What would you like to build (for example, a medical device, "
+                "digital health tool, diagnostic, or biotech product), and how far "
+                "along is it (idea, prototype, or testing)?"
+            )
+            lead = dict(state.get("lead", {}))
+            lead["recommended_programs"] = []
+            lead["recommended_facilities"] = []
+            return {
+                "lead": lead,
+                "recommended_program_urls": {},
+                "recommended_facility_urls": {},
+                "recommended_programs": [],
+                "recommended_facilities": [],
+                "recommended_sources": {},
+                "retrieved_chunks": [],
+                "awaiting_confirmation": False,
+                "messages": [AIMessage(content=question)],
+            }
+
+        latest_message = self._latest_user_message(messages)
+        funding_amount_question = bool(
+            _FUNDING_AMOUNT_QUESTION_PATTERN.search(latest_message)
+        )
+        lead = dict(state.get("lead", {}))
+        hint_message = latest_message.strip()
+        if (
+            _EMAIL_PATTERN.search(hint_message)
+            or _YES_PATTERN.fullmatch(hint_message)
+            or _NO_PATTERN.fullmatch(hint_message)
+            or hint_message.casefold() == str(lead.get("name", "")).casefold()
+        ):
+            hint_message = ""
+        hint_text = " ".join(
+            (
+                hint_message,
+                str(lead.get("startup_summary", "")),
+                str(lead.get("needs", "")),
+            )
+        )
+        hinted_facilities = _hinted_facilities(hint_text)
         search_query = " ".join(
             value
             for value in (
@@ -619,9 +1318,12 @@ class FounderAgent:
             if value
         )
         chunks = self._search(search_query, 6)
-        if _FUNDING_PATTERN.search(latest_message) or _FUNDING_PATTERN.search(
-            str(lead.get("needs", ""))
-        ):
+        funding_question = bool(
+            _FUNDING_PATTERN.search(latest_message)
+            or _FUNDING_AMOUNT_QUESTION_PATTERN.search(latest_message)
+            or _FUNDING_PATTERN.search(str(lead.get("needs", "")))
+        )
+        if funding_question:
             need_text = str(lead.get("needs", "") or latest_message).strip()
             funding_query = f"{need_text} funding programs eligibility"
             funding_chunks = self._search(funding_query, 6)
@@ -635,6 +1337,39 @@ class FounderAgent:
                     seen_chunks.add(key)
                     merged_chunks.append(chunk)
             chunks = merged_chunks[:12]
+        requested_program_pages = (
+            _requested_program_pages(latest_message)
+            if state.get("in_scope_information_request")
+            else []
+        )
+        if requested_program_pages:
+            page_queries = [
+                (name, url)
+                for name, url in PROGRAM_ALLOWLIST.items()
+                if url in requested_program_pages
+            ]
+            requested_chunks: list[dict[str, str | float]] = []
+            for name, _ in page_queries:
+                requested_chunks.extend(
+                    self._search(f"{name} program eligibility details", 6)
+                )
+            chunks = [
+                chunk
+                for chunk in chunks + requested_chunks
+                if str(chunk.get("source_url", "")).strip()
+                in requested_program_pages
+            ]
+            unique_chunks: list[dict[str, str | float]] = []
+            seen_chunks = set()
+            for chunk in chunks:
+                key = (
+                    str(chunk.get("source_url", "")).strip(),
+                    str(chunk.get("text", "")).strip(),
+                )
+                if key not in seen_chunks:
+                    seen_chunks.add(key)
+                    unique_chunks.append(chunk)
+            chunks = unique_chunks
         chunk_text = "\n\n".join(
             f"Source URL: {chunk.get('source_url', '')}\n"
             f"Content: {chunk.get('text', '')}"
@@ -665,7 +1400,7 @@ class FounderAgent:
             )
             if not isinstance(output, RecommendationOutput):
                 output = RecommendationOutput.model_validate(output)
-            answer = output.answer.strip()
+            answer = _sanitize_funding_promises(output.answer.strip())
             answer = re.sub(
                 r"\bgreat fit\b",
                 "may fit",
@@ -678,23 +1413,39 @@ class FounderAgent:
                 answer,
                 flags=re.IGNORECASE,
             )
-            answer = re.sub(
-                r"\byou will receive\b",
-                "funding, if applicable, would need confirmation",
+            funding_requested = bool(
+                _FUNDING_REQUEST_PATTERN.search(latest_message)
+                or _FUNDING_AMOUNT_QUESTION_PATTERN.search(latest_message)
+                or _FUNDING_REQUEST_PATTERN.search(str(lead.get("needs", "")))
+            )
+            answer = _constrain_funding_amounts(
                 answer,
-                flags=re.IGNORECASE,
+                funding_requested=funding_requested,
+                retrieved_text=chunk_text,
             )
             program_recommendations = self._supported_program_recommendations(
                 output.program_recommendations,
                 chunks,
                 str(lead.get("needs", "") or latest_message),
             )
+            program_recommendations = [
+                item.model_copy(
+                    update={"reason": _sanitize_funding_promises(item.reason)}
+                )
+                for item in program_recommendations
+            ]
             programs = [item.name for item in program_recommendations]
             facilities = self._facility_matches(
                 output.recommended_facilities,
                 latest_message,
                 lead,
                 chunk_text,
+                hinted=hinted_facilities,
+            )
+            answer = _sanitize_facility_mentions(
+                answer,
+                output.recommended_facilities,
+                facilities,
             )
         else:
             answer = f"please contact the team at {self._contact_email}"
@@ -702,14 +1453,19 @@ class FounderAgent:
             facilities = []
 
         lines = [answer] if answer else []
+        has_recommendation = bool(programs or facilities)
         if user_has_shared_project and programs:
             program_recommendations = locals().get("program_recommendations", [])
             if program_recommendations:
                 names = ", ".join(item.name for item in program_recommendations)
-                lines[0] = (
+                intro = (
                     f"Possible supported options may include {names}. "
                     "These are cautious matches, and eligibility is confirmed by YTI."
                 )
+                if lines:
+                    lines[0] = intro
+                else:
+                    lines.append(intro)
                 lines.append("Relevant programs:")
                 for item in program_recommendations:
                     lines.append(f"- {item.name}: {item.reason} Source: {item.source_url}")
@@ -726,26 +1482,55 @@ class FounderAgent:
                 for item in locals().get("program_recommendations", [])
             )
         )
-        used_urls.extend(
-            str(chunk.get("source_url", "")).strip()
-            for chunk in chunks
+        facility_page_urls = [
+            FACILITY_ALLOWLIST[facility]
             for facility in facilities
-            if facility.casefold() in str(chunk.get("text", "")).casefold()
-        )
+        ]
+        used_urls.extend(facility_page_urls)
         valid_chunk_urls = {
             str(chunk.get("source_url", "")).strip()
             for chunk in chunks
             if chunk.get("source_url")
         }
+        used_urls.extend(
+            url for url in requested_program_pages if url in valid_chunk_urls
+        )
+        source_urls = getattr(locals().get("output"), "source_urls", [])
+        used_urls.extend(
+            url.strip()
+            for url in source_urls
+            if isinstance(url, str) and url.strip() in valid_chunk_urls
+        )
         used_urls = list(
             dict.fromkeys(
                 url
                 for url in used_urls
-                if url in valid_chunk_urls and url not in generic_urls
+                if (
+                    url in valid_chunk_urls
+                    or url in facility_page_urls
+                )
+                and url not in generic_urls
             )
         )
         if used_urls:
             lines.append(f"Sources: {', '.join(used_urls)}")
+        if funding_amount_question and chunks:
+            lines.append(
+                "The amounts are maximums, not guaranteed; actual support depends "
+                "on selection and the scheme's guidelines."
+            )
+            conditions = _key_eligibility_conditions(chunk_text)
+            if conditions:
+                lines.append(
+                    "Key conditions on the page: "
+                    f"{'; '.join(conditions)}. Check the page for the full list."
+                )
+            else:
+                lines.append(
+                    "Key conditions on the page: Not enough conditions were "
+                    "clearly stated in the retrieved text. Check the page for "
+                    "the full list."
+                )
         lines.append("Eligibility and funding details are confirmed by the YTI team.")
 
         if not user_has_shared_project:
@@ -754,7 +1539,7 @@ class FounderAgent:
                 "facilities fit."
             )
             awaiting_confirmation = False
-        else:
+        elif has_recommendation:
             if state.get("email_sent"):
                 lines.append(
                     "Your details have already been sent; I will not send them again."
@@ -769,6 +1554,8 @@ class FounderAgent:
             else:
                 lines.append("Would you like me to send your details to the YTI team?")
                 awaiting_confirmation = True
+        else:
+            awaiting_confirmation = False
 
         lead["recommended_programs"] = programs
         lead["recommended_facilities"] = facilities
@@ -776,22 +1563,10 @@ class FounderAgent:
             item.name: item.source_url
             for item in locals().get("program_recommendations", [])
         }
-        facility_urls: dict[str, str] = {}
-        valid_chunk_urls = {
-            str(chunk.get("source_url", "")).strip()
-            for chunk in chunks
-            if chunk.get("source_url")
+        facility_urls = {
+            facility: FACILITY_ALLOWLIST[facility]
+            for facility in facilities
         }
-        for facility in facilities:
-            for chunk in chunks:
-                chunk_url = str(chunk.get("source_url", "")).strip()
-                if (
-                    chunk_url in valid_chunk_urls
-                    and facility.casefold()
-                    in str(chunk.get("text", "")).casefold()
-                ):
-                    facility_urls[facility] = chunk_url
-                    break
         return {
             "lead": lead,
             "recommended_program_urls": program_urls,
@@ -866,6 +1641,15 @@ class FounderAgent:
             page_text = " ".join(page_chunks.get(source_url, [])).strip()
             if not page_text:
                 continue
+            reason = _constrain_funding_amounts(
+                reason,
+                funding_requested=bool(
+                    _FUNDING_REQUEST_PATTERN.search(project_context)
+                ),
+                retrieved_text=page_text,
+            ).strip()
+            if not reason:
+                continue
             concrete_reason = FounderAgent._extract_concrete_program_reason(
                 name,
                 reason,
@@ -909,12 +1693,12 @@ class FounderAgent:
 
         claimed_terms = re.findall(
             r"\b(?:funding|seed|prototype|prototyping|prototype-stage|"
-            r"medtech|medical|manufacturing|clinical|incubation|validation|"
+            r"medtech|medical|healthcare|manufacturing|clinical|incubation|validation|"
             r"electronics|pcb|stage|startup)\b",
             lower_reason,
         )
         page_terms = set(claimed_terms) & set(
-            re.findall(r"[a-z][a-z-]{2,}", lower_page)
+            re.findall(r"[a-z]{3,}", lower_page)
         )
         if not page_terms:
             return None
@@ -939,8 +1723,16 @@ class FounderAgent:
         latest_message: str,
         lead: dict[str, Any],
         context: str,
+        hinted: list[str],
     ) -> list[str]:
-        """Return only facilities clearly relevant to the described category."""
+        """Return allowlisted hints before validated model-proposed facilities."""
+        matched_hints = list(
+            dict.fromkeys(
+                facility
+                for facility in hinted
+                if facility in FACILITY_ALLOWLIST
+            )
+        )
         project_text = " ".join(
             (
                 latest_message,
@@ -948,13 +1740,17 @@ class FounderAgent:
                 str(lead.get("needs", "")),
             )
         ).casefold()
-        is_wearable_electronics = bool(
-            re.search(r"\b(wearable|ecg|electronic|electronics|pcb|medical device|sensor)\b", project_text)
+        is_device_electronics = bool(
+            re.search(
+                r"\b(wearable|ecg|electronic|electronics|pcb|medical device|"
+                r"sensor|sensors|pump|pumps|monitor|monitors|firmware|iot)\b",
+                project_text,
+            )
         )
         mentions_trials = bool(
-            re.search(r"\b(test|testing|clinical trial|validation)\b", project_text)
+            re.search(r"\b(test|testing|clinical|trial|validation)\b", project_text)
         )
-        if is_wearable_electronics:
+        if is_device_electronics:
             allowed = (
                 "electronics workbench",
                 "pcb manufacturing",
@@ -964,9 +1760,16 @@ class FounderAgent:
                 "subtractive manufacturing",
                 "medical device manufacturing",
                 "manufacturing",
+                "software integration",
             )
             if mentions_trials:
                 allowed += ("clinical trial", "clinical trial facility")
+            if re.search(r"\b(sterile|implant|implants|disposable|disposables|cleanroom)\b", project_text):
+                allowed += ("cleanrooms",)
+            if re.search(r"\b(cell|cells|tissue|tissues|bioprinting)\b", project_text):
+                allowed += ("bioprinting",)
+            if re.search(r"\b(mechanical parts?|enclosure|casing|housing)\b", project_text):
+                allowed += ("plastic injection moulding",)
         else:
             if mentions_trials:
                 allowed = ("clinical trial", "clinical trial facility")
@@ -975,33 +1778,59 @@ class FounderAgent:
 
         matched: list[str] = []
         context_lower = context.casefold()
+        source_urls = {
+            source_url.casefold()
+            for source_url in re.findall(
+                r"^Source URL:\s*(\S+)",
+                context,
+                re.MULTILINE,
+            )
+        }
         for facility in facilities:
-            clean = facility.strip()
-            slug_match = clean.casefold().replace(" ", "-")
+            canonical = _canonical_facility_name(facility)
             if (
-                clean
-                and (
-                    clean.casefold() in context_lower
-                    or slug_match in context_lower
-                    or clean.casefold().replace(" manufacturing", "") in context_lower
-                    or clean.casefold().replace(" and assembly", "") in context_lower
-                )
-                and (not is_wearable_electronics or any(
-                    term in clean.casefold() for term in allowed
-                ))
+                not canonical
+                or canonical in matched_hints
+                or canonical in matched
             ):
-                matched.append(clean)
-        return list(dict.fromkeys(matched))
+                continue
+            page_url = FACILITY_ALLOWLIST[canonical]
+            alias_terms = [
+                canonical,
+                *(
+                    alias
+                    for alias, target in _FACILITY_ALIASES.items()
+                    if target == canonical
+                ),
+            ]
+            supported = (
+                page_url.casefold() in source_urls
+                or any(term.casefold() in context_lower for term in alias_terms)
+            )
+            category_matches = (
+                not is_device_electronics
+                or any(term in canonical.casefold() for term in allowed)
+            )
+            if supported and category_matches:
+                matched.append(canonical)
+        return list(dict.fromkeys([*matched_hints, *matched]))[:4]
 
     def _route_after_recommend(self, state: AgentState) -> str:
         """Send only when consent and all mandatory lead fields are present."""
+        if state.get("off_topic"):
+            return "end"
+        has_recommendation = bool(
+            state.get("recommended_programs")
+            or state.get("recommended_facilities")
+        )
         if (
-            state.get("confirmed")
+            state.get("user_has_shared_project")
+            and has_recommendation
+            and state.get("confirmed")
             and not state.get("email_sent")
-            and not self._missing_required_fields(
-                state.get("lead", {})
-            )
         ):
+            if self._missing_required_fields(state.get("lead", {})):
+                return "clarify"
             return "confirm_send"
         return "end"
 
@@ -1027,7 +1856,9 @@ class FounderAgent:
         normalized_stage = self._derive_stage(full_user_text)
         lead_fields["stage"] = normalized_stage
         if (
-            not state.get("confirmed")
+            not state.get("user_has_shared_project")
+            or (not recommended_programs and not recommended_facilities)
+            or not state.get("confirmed")
             or state.get("email_sent")
             or self._missing_required_fields(lead_fields)
         ):

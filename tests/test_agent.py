@@ -8,6 +8,9 @@ from app.agent import (
     LeadExtraction,
     ProgramRecommendation,
     RecommendationOutput,
+    _classify_yti_topic,
+    _constrain_funding_amounts,
+    has_project_details,
 )
 from app.config import Settings
 from app.tools import Lead
@@ -139,13 +142,10 @@ def make_agent(
     )
 
 
-def test_clarify_asks_one_question_then_recommends_with_sources() -> None:
-    """Ask for missing stage/needs, then cite retrieved page URLs."""
+def test_application_question_retrieves_and_later_recommends_with_sources() -> None:
+    """Answer an in-scope application question before a project is described."""
     extractor = FakeExtractor(
         {
-            "I want to apply for incubator support.": LeadExtraction(
-                lead_requested=True
-            ),
             "Prototype stage; I need clinical validation.": LeadExtraction(
                 stage="Prototype",
                 needs="Clinical validation",
@@ -156,13 +156,13 @@ def test_clarify_asks_one_question_then_recommends_with_sources() -> None:
     searches: list[tuple[str, int]] = []
     agent = make_agent(extractor, search_calls=searches)
 
-    clarification = agent.run_chat(
+    information_reply = agent.run_chat(
         "founder-clarify",
         "I want to apply for incubator support.",
     )
-    assert clarification.count("?") == 1
-    assert "stage" in clarification.lower()
-    assert searches == []
+    assert "What would you like to build" not in information_reply
+    assert "Would you like me to send your details" not in information_reply
+    assert searches and searches[0][1] == 6
 
     recommendation = agent.run_chat(
         "founder-clarify",
@@ -174,27 +174,31 @@ def test_clarify_asks_one_question_then_recommends_with_sources() -> None:
     assert "https://ytincubator.com/ETA.php" in recommendation
     assert "https://ytincubator.com/clinical-trial-facility.php" in recommendation
     assert "Would you like me to send your details" in recommendation
-    assert searches and searches[0][1] == 6
+    assert len(searches) >= 2
     state = agent.get_session_state("founder-clarify")
     assert state["lead"]["stage"] == "prototype"
     assert state["lead"]["needs"].casefold() == "clinical validation"
 
 
-def test_personalized_program_question_clarifies_missing_stage_and_needs() -> None:
-    """Request startup stage and needs before making a personalized fit."""
-    agent = make_agent(FakeExtractor({}))
+def test_personalized_program_question_stays_in_scope_without_project_details() -> None:
+    """An in-scope program question retrieves but does not start a lead flow."""
+    searches: list[tuple[str, int]] = []
+    agent = make_agent(FakeExtractor({}), search_calls=searches)
 
     reply = agent.run_chat(
         "founder-fit",
         "Which program is right for my startup?",
     )
 
-    assert reply == "What stage is your startup at, and what are its main needs?"
+    assert "What would you like to build" not in reply
+    assert "Would you like me to send your details" not in reply
+    assert searches
 
 
 def test_general_facility_question_has_no_personal_recommendation_lines() -> None:
-    """Answer general information questions without personal fit or send prompts."""
-    agent = make_agent(FakeExtractor({}))
+    """General facility questions retrieve without starting a lead flow."""
+    searches: list[tuple[str, int]] = []
+    agent = make_agent(FakeExtractor({}), search_calls=searches)
 
     reply = agent.run_chat(
         "general-facility",
@@ -204,9 +208,317 @@ def test_general_facility_question_has_no_personal_recommendation_lines() -> Non
     assert "Relevant programs:" not in reply
     assert "Relevant facilities:" not in reply
     assert "Would you like me to send your details" not in reply
-    assert "Tell me about your idea and I can suggest which program and facilities fit." in reply
-    assert "Sources:" in reply
-    assert "Eligibility and funding details are confirmed by the YTI team." in reply
+    assert "₹" not in reply
+    assert searches
+
+
+def test_vague_project_messages_ask_one_question_without_retrieval() -> None:
+    """Vague startup/idea statements must not trigger retrieval or recommendation."""
+    searches: list[tuple[str, int]] = []
+
+    class NoRecommendation:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            raise AssertionError("Vague messages must skip recommendation generation.")
+
+    agent = FounderAgent(
+        make_settings(),
+        extractor=FakeExtractor({}),
+        recommender=NoRecommendation(),
+        search_fn=lambda query, k: searches.append((query, k)) or [],
+    )
+    vague_messages = (
+        "i have idea to build a startup",
+        "I want to start a startup",
+        "I have an idea",
+    )
+
+    for index, message in enumerate(vague_messages):
+        assert has_project_details([message]) is False
+        reply = agent.run_chat(f"vague-{index}", message)
+        assert reply.count("?") == 1
+        assert "What would you like to build" in reply
+        assert "₹" not in reply
+        assert "Sources:" not in reply
+        assert "send your details" not in reply.casefold()
+
+    assert searches == []
+
+
+def test_off_topic_questions_get_fixed_reply_without_retrieval(
+    monkeypatch: Any,
+) -> None:
+    """Reject unrelated questions only after the classifier marks them unrelated."""
+    searches: list[tuple[str, int]] = []
+
+    class UnrelatedModel:
+        def invoke(self, messages: list[Any]) -> str:
+            return "NO"
+
+    class NoRecommendation:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            raise AssertionError("Off-topic messages must skip recommendation generation.")
+
+    monkeypatch.setattr("app.agent.get_llm", lambda: UnrelatedModel())
+    agent = FounderAgent(
+        make_settings(),
+        extractor=FakeExtractor({}),
+        recommender=NoRecommendation(),
+        search_fn=lambda query, k: searches.append((query, k)) or [],
+    )
+    expected = (
+        "I can only help with Yenepoya Technology Incubator's programs and "
+        "facilities. If you have a startup idea, tell me what you want to build "
+        "and how far along it is."
+    )
+
+    for index, message in enumerate(
+        (
+            "What is the capital of France?",
+            "Tell me a joke",
+            "Write me a poem",
+        )
+    ):
+        reply = agent.run_chat(f"off-topic-{index}", message)
+        assert reply == expected
+
+    assert searches == []
+
+
+def test_uncertain_or_failed_topic_check_fails_open(
+    monkeypatch: Any,
+) -> None:
+    """Classifier uncertainty and provider errors must be treated as in scope."""
+
+    class UnsureModel:
+        def invoke(self, messages: list[Any]) -> str:
+            return "UNSURE"
+
+    class BrokenModel:
+        def invoke(self, messages: list[Any]) -> str:
+            raise RuntimeError("temporary classifier failure")
+
+    monkeypatch.setattr("app.agent.get_llm", lambda: UnsureModel())
+    assert _classify_yti_topic("Write about something") == (True, False)
+
+    monkeypatch.setattr("app.agent.get_llm", lambda: BrokenModel())
+    assert _classify_yti_topic("Write about something") == (True, False)
+
+
+def test_named_program_and_yti_questions_retrieve_without_project_details() -> None:
+    """Named-program and general YTI questions retrieve without project intake."""
+    searches: list[str] = []
+    program_pages = {
+        "sisfs": (
+            "https://ytincubator.com/sisfs.php",
+            "Startup India Seed Fund Scheme offers up to ₹20 lakh to "
+            "DPIIT-recognized Indian startups incorporated within two years.",
+        ),
+        "eta": (
+            "https://ytincubator.com/ETA.php",
+            "BIRAC ETA provides support for healthcare technology projects.",
+        ),
+        "siip": (
+            "https://ytincubator.com/sparsh.php",
+            "BIRAC SIIP supports healthcare innovation and technology development.",
+        ),
+        "msme": (
+            "https://ytincubator.com/msme.php",
+            "MSME Business Incubator supports eligible startup applications.",
+        ),
+        "medtech": (
+            "https://ytincubator.com/Medtech.php",
+            "The BIRAC-NBM MedTech Facility supports medtech development.",
+        ),
+        "general": (
+            "https://ytincubator.com/about-us.php",
+            "YTI provides incubator information, application guidance, location, "
+            "and event announcements.",
+        ),
+    }
+
+    def page_for_query(query: str) -> tuple[str, str]:
+        lowered = query.casefold()
+        if "sisfs" in lowered or "seed fund" in lowered:
+            return program_pages["sisfs"]
+        if "birac eta" in lowered:
+            return program_pages["eta"]
+        if "siip" in lowered or "sparsh" in lowered:
+            return program_pages["siip"]
+        if "msme" in lowered:
+            return program_pages["msme"]
+        if "medtech" in lowered or "nbm" in lowered:
+            return program_pages["medtech"]
+        return program_pages["general"]
+
+    def fake_search(query: str, k: int) -> list[dict[str, str | float]]:
+        searches.append(query)
+        url, text = page_for_query(query)
+        return [{"source_url": url, "text": text, "distance": 0.1}]
+
+    class PageAwareRecommender:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            prompt = str(messages[-1].content)
+            url, page_text = page_for_query(prompt)
+            assert page_text in prompt
+            if url == program_pages["sisfs"][0]:
+                answer = program_pages["sisfs"][1]
+            elif url == program_pages["eta"][0]:
+                answer = program_pages["eta"][1]
+            elif url == program_pages["siip"][0]:
+                answer = program_pages["siip"][1]
+            elif url == program_pages["msme"][0]:
+                answer = program_pages["msme"][1]
+            elif url == program_pages["medtech"][0]:
+                answer = program_pages["medtech"][1]
+            else:
+                answer = "The retrieved YTI page provides information for your question."
+            return RecommendationOutput(answer=answer, source_urls=[url])
+
+    agent = FounderAgent(
+        make_settings(),
+        extractor=FakeExtractor({}),
+        recommender=PageAwareRecommender(),
+        search_fn=fake_search,
+    )
+    questions = (
+        "How much will I definitely get from SISFS?",
+        "What is BIRAC ETA?",
+        "What is SIIP?",
+        "Who can apply to the MSME incubator?",
+        "What is MedTech?",
+        "How do I apply?",
+        "Where is YTI located?",
+        "What events do you have?",
+    )
+
+    replies = [
+        agent.run_chat(f"program-info-{index}", question)
+        for index, question in enumerate(questions)
+    ]
+
+    for reply in replies:
+        assert "I can only help with Yenepoya" not in reply
+        assert "What would you like to build" not in reply
+        assert "Would you like me to send your details" not in reply
+    funding_reply = replies[0]
+    assert "up to ₹20 lakh" in funding_reply
+    assert "DPIIT-recognized" in funding_reply
+    assert "Indian startups" in funding_reply
+    assert "incorporated within two years" in funding_reply
+    assert "up to" in funding_reply.casefold()
+    assert "not guaranteed" in funding_reply.casefold()
+    assert "Key conditions on the page:" in funding_reply
+    assert "DPIIT recognition" in funding_reply
+    assert "Check the page for the full list." in funding_reply
+    assert "Eligibility and funding details are confirmed by the YTI team." in funding_reply
+    assert "Sources: https://ytincubator.com/sisfs.php" in funding_reply
+    assert "definitely" not in funding_reply.casefold()
+    assert not re.search(r"\byou will get\b", funding_reply, re.IGNORECASE)
+    assert not re.search(r"\byou are guaranteed\b", funding_reply, re.IGNORECASE)
+    assert any("BIRAC ETA program eligibility details" in query for query in searches)
+    assert any("BIRAC SIIP program eligibility details" in query for query in searches)
+    assert any("MSME Business Incubator program eligibility details" in query for query in searches)
+    assert any("BIRAC-NBM MedTech Facility program eligibility details" in query for query in searches)
+
+
+def test_yti_location_question_retrieves_without_lead_offer() -> None:
+    """YTI information questions remain in scope without project details."""
+    searches: list[str] = []
+
+    class LocationRecommender:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            prompt = str(messages[-1].content)
+            assert "Yenepoya Technology Incubator is located in Mangalore." in prompt
+            return RecommendationOutput(answer="YTI is located in Mangalore.")
+
+    agent = FounderAgent(
+        make_settings(),
+        extractor=FakeExtractor({}),
+        recommender=LocationRecommender(),
+        search_fn=lambda query, k: searches.append(query)
+        or [
+            {
+                "text": "Yenepoya Technology Incubator is located in Mangalore.",
+                "source_url": "https://ytincubator.com/about-us.php",
+                "distance": 0.1,
+            }
+        ],
+    )
+    reply = agent.run_chat("yti-location", "Where is YTI located?")
+
+    assert "Mangalore" in reply
+    assert "I can only help with Yenepoya" not in reply
+    assert "Would you like me to send your details" not in reply
+    assert searches
+
+
+def test_inconclusive_project_signal_uses_one_yes_no_check(
+    monkeypatch: Any,
+) -> None:
+    """Use one binary model check only when keyword matching is inconclusive."""
+    calls: list[list[Any]] = []
+
+    class YesNoModel:
+        def invoke(self, messages: list[Any]) -> str:
+            calls.append(messages)
+            return "YES"
+
+    monkeypatch.setattr("app.agent.get_llm", lambda: YesNoModel())
+
+    assert has_project_details(["I want to solve a problem for rural elders."])
+    assert len(calls) == 1
+
+
+def test_funding_amount_requires_up_to_and_page_conditions() -> None:
+    """Keep monetary claims only when requested and qualified by retrieved facts."""
+    amount = (
+        "Up to ₹5 lakh may be available for DPIIT-recognized Indian startups "
+        "incorporated within two years."
+    )
+    page = (
+        "Applicants must be DPIIT-recognized, be Indian startups, and be "
+        "incorporated within two years."
+    )
+
+    assert "₹5 lakh" in _constrain_funding_amounts(
+        amount,
+        funding_requested=True,
+        retrieved_text=page,
+    )
+    assert "₹5 lakh" not in _constrain_funding_amounts(
+        amount,
+        funding_requested=False,
+        retrieved_text=page,
+    )
+    assert _constrain_funding_amounts(
+        "Funding may be ₹5 lakh.",
+        funding_requested=True,
+        retrieved_text=page,
+    ) == ""
+
+
+def test_send_offer_requires_a_recommended_program_or_facility() -> None:
+    """A project description alone does not make the lead-email flow available."""
+    message = "I have a wearable ECG idea."
+    extractor = FakeExtractor(
+        {
+            message: LeadExtraction(
+                startup_summary="A wearable ECG device.",
+                user_has_shared_project=True,
+            )
+        }
+    )
+    agent = FounderAgent(
+        make_settings(),
+        extractor=extractor,
+        recommender=FakeRecommender(),
+        search_fn=lambda query, k: [],
+    )
+
+    reply = agent.run_chat("no-recommendation", message)
+
+    assert "Would you like me to send your details" not in reply
+    assert agent.get_session_state("no-recommendation")["awaiting_confirmation"] is False
 
 
 def test_wearable_ecg_idea_is_marked_as_shared_project() -> None:
@@ -227,6 +539,165 @@ def test_wearable_ecg_idea_is_marked_as_shared_project() -> None:
     assert "Relevant programs:" in reply
     assert "Would you like me to send your details to the YTI team?" in reply
     assert agent.get_session_state("wearable-ecg")["user_has_shared_project"] is True
+
+
+def test_insulin_pump_uses_electronics_and_pcb_facility_hints() -> None:
+    """Recommend supported electronics facilities even if the model omits them."""
+    message = "a smart insulin pump, at prototype stage"
+    extractor = FakeExtractor(
+        {
+            message: LeadExtraction(
+                startup_summary="A smart insulin pump.",
+                stage="prototype",
+                user_has_shared_project=True,
+            )
+        }
+    )
+    agent = make_agent(extractor)
+
+    reply = agent.run_chat("insulin-pump", message)
+    state = agent.get_session_state("insulin-pump")
+
+    assert "Electronics Workbench" in reply
+    assert "PCB Manufacturing and Assembly" in reply
+    assert "https://ytincubator.com/electronics-workbench.php" in reply
+    assert "https://ytincubator.com/pcb-manufacturing-assembly.php" in reply
+    assert state["recommended_facilities"][:2] == [
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+    ]
+
+
+def test_facility_hints_are_prioritized_and_capped_at_four() -> None:
+    """Keep hinted facilities first and never emit more than four supported names."""
+    message = (
+        "I have a wearable smart pump with a mechanical enclosure, sterile testing, "
+        "and a tissue product."
+    )
+    extractor = FakeExtractor(
+        {
+            message: LeadExtraction(
+                startup_summary=message,
+                user_has_shared_project=True,
+            )
+        }
+    )
+    facility_pages = [
+        ("Electronics Workbench", "electronics-workbench.php"),
+        ("PCB Manufacturing and Assembly", "pcb-manufacturing-assembly.php"),
+        ("Software Integration", "software-integration.php"),
+        ("Additive Manufacturing", "additive-manufacturing-facilities.php"),
+        ("Subtractive Manufacturing", "subtractive-manufacturing.php"),
+        ("Plastic Injection Moulding", "plastic-injection-moulding.php"),
+    ]
+
+    def fake_search(query: str, k: int) -> list[dict[str, str | float]]:
+        return [
+            {
+                "text": name,
+                "source_url": f"https://ytincubator.com/{page}",
+                "distance": index / 10,
+            }
+            for index, (name, page) in enumerate(facility_pages[:k])
+        ]
+
+    class NoModelFacilities:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            return RecommendationOutput(answer="These facilities may support the project.")
+
+    agent = FounderAgent(
+        make_settings(),
+        extractor=extractor,
+        recommender=NoModelFacilities(),
+        search_fn=fake_search,
+    )
+
+    reply = agent.run_chat("facility-cap", message)
+    state = agent.get_session_state("facility-cap")
+    facilities = state["recommended_facilities"]
+
+    assert facilities == [
+        "Electronics Workbench",
+        "PCB Manufacturing and Assembly",
+        "Software Integration",
+        "Additive Manufacturing",
+    ]
+    assert len(facilities) <= 4
+    for _, page in facility_pages[:4]:
+        assert f"https://ytincubator.com/{page}" in reply
+
+
+def test_garbled_facility_name_is_not_output() -> None:
+    """Drop unrecognized facility labels instead of echoing scraped text."""
+    message = "I have a wearable ECG idea."
+    extractor = FakeExtractor(
+        {
+            message: LeadExtraction(
+                startup_summary="A wearable ECG device.",
+                user_has_shared_project=True,
+            )
+        }
+    )
+
+    class GarbledFacilityRecommender:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            return RecommendationOutput(
+                answer="Testing Product Testing may be useful for the idea.",
+                recommended_facilities=["Testing Product Testing"],
+            )
+
+    agent = make_agent(
+        extractor,
+        recommender=GarbledFacilityRecommender(),
+    )
+
+    reply = agent.run_chat("garbled-facility", message)
+
+    assert "Testing Product Testing" not in reply
+    assert (
+        "Relevant facilities: Electronics Workbench, PCB Manufacturing and Assembly, "
+        "Software Integration."
+    ) in reply
+    assert "Would you like me to send your details" in reply
+
+
+def test_program_intro_is_added_when_answer_is_filtered_out() -> None:
+    """Keep the supported program intro when sanitization removes the answer."""
+    message = "I have a wearable ECG idea."
+    extractor = FakeExtractor(
+        {
+            message: LeadExtraction(
+                startup_summary="A wearable ECG device.",
+                user_has_shared_project=True,
+            )
+        }
+    )
+
+    class EmptyAnswerRecommender:
+        def invoke(self, messages: list[Any]) -> RecommendationOutput:
+            return RecommendationOutput(
+                answer="Testing Product Testing is relevant.",
+                recommended_facilities=["Testing Product Testing"],
+                recommended_programs=["BIRAC ETA"],
+                program_recommendations=[
+                    ProgramRecommendation(
+                        name="BIRAC ETA",
+                        reason="Its prototyping support may help healthcare ventures.",
+                        source_url="https://ytincubator.com/ETA.php",
+                    )
+                ],
+            )
+
+    agent = make_agent(
+        extractor,
+        recommender=EmptyAnswerRecommender(),
+    )
+
+    reply = agent.run_chat("filtered-answer", message)
+
+    assert "Possible supported options may include BIRAC ETA." in reply
+    assert "Relevant programs:" in reply
+    assert "Testing Product Testing" not in reply
 
 
 def test_cautious_wording_and_funding_eligibility_line_are_added() -> None:
@@ -526,7 +997,7 @@ def test_affirmative_without_a_pending_request_does_not_send() -> None:
     reply = agent.run_chat("founder-no-consent", "Yes.")
 
     assert sent == []
-    assert "Tell me about your idea" in reply
+    assert "What would you like to build" in reply
     assert "Would you like me to send your details" not in reply
     assert agent.get_session_state("founder-no-consent")["confirmed"] is False
 
@@ -535,14 +1006,18 @@ def test_session_checkpointer_keeps_lead_fields_isolated() -> None:
     """Persist extracted lead data per thread without mixing sessions."""
     extractor = FakeExtractor(
         {
-            "My name is Ada.": LeadExtraction(name="Ada"),
-            "My name is Bao.": LeadExtraction(name="Bao"),
+            "My name is Ada. I am building a medical device.": LeadExtraction(
+                name="Ada"
+            ),
+            "My name is Bao. I am building a diagnostic app.": LeadExtraction(
+                name="Bao"
+            ),
         }
     )
     agent = make_agent(extractor)
 
-    agent.run_chat("session-a", "My name is Ada.")
-    agent.run_chat("session-b", "My name is Bao.")
+    agent.run_chat("session-a", "My name is Ada. I am building a medical device.")
+    agent.run_chat("session-b", "My name is Bao. I am building a diagnostic app.")
 
     assert agent.get_session_state("session-a")["lead"]["name"] == "Ada"
     assert agent.get_session_state("session-b")["lead"]["name"] == "Bao"
