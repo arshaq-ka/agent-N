@@ -62,7 +62,10 @@ def create_app(
             agent_instance = get_agent()
             reply = agent_instance.run_chat(request.session_id, request.message)
             state = agent_instance.get_session_state(request.session_id)
-            pending = bool(state.get("confirmed") or state.get("awaiting_confirmation"))
+            pending = bool(
+                state.get("awaiting_confirmation")
+                or (state.get("consent_granted") and not state.get("email_sent"))
+            )
             return ChatResponse(reply=reply, pending_confirmation=pending)
         except Exception as exc:
             text = str(exc).lower()
@@ -92,12 +95,6 @@ def create_app(
                 status_code=409,
                 detail="The lead email has already been processed.",
             )
-        if not state.get("lead"):
-            raise HTTPException(
-                status_code=404,
-                detail="No founder lead is available for confirmation.",
-            )
-
         message = (
             "Yes, I confirm that you may email my details."
             if request.confirmed
@@ -117,7 +114,9 @@ def create_app(
         result = state.get("email_result")
         if isinstance(result, str) and result.startswith("Error sending lead email:"):
             raise HTTPException(status_code=502, detail=result)
-        sent = result == "Lead email sent successfully."
+        sent = result == "Lead email sent successfully." or (
+            isinstance(result, str) and result.startswith("DRY_RUN:")
+        )
         return ConfirmationResponse(sent=sent, message=result or reply)
 
     return app

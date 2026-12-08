@@ -1,7 +1,7 @@
 """Interactive command-line client for the YTI founder-support agent."""
 
+import logging
 import re
-import traceback
 
 from dotenv import load_dotenv
 
@@ -10,6 +10,7 @@ load_dotenv()
 from app.agent import FounderAgent
 from app.config import get_settings
 
+LOGGER = logging.getLogger(__name__)
 _agent: FounderAgent | None = None
 
 
@@ -41,10 +42,10 @@ def main() -> None:
             error = str(exc).strip() or type(exc).__name__
             lower_error = error.lower()
             if "429" in lower_error or "rate limit" in lower_error or "quota" in lower_error:
-                print("Rate limit reached, please wait a minute and try again")
+                print("I'm getting a lot of requests right now, please try again in a minute.")
             else:
-                print(f"Error: {error}")
-                traceback.print_exc()
+                LOGGER.error("CLI conversation turn failed: %s", error)
+                print("Sorry, something went wrong. Please try again.")
 
 
 if __name__ == "__main__":
