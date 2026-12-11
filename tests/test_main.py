@@ -49,6 +49,12 @@ class FakeAgent:
         return self.states.get(session_id, {})
 
 
+class EmptyReplyAgent(FakeAgent):
+    def run_chat(self, session_id: str, message: str) -> str:
+        self.calls.append((session_id, message))
+        return "  \n"
+
+
 def test_chat_delegates_to_agent_with_session_id() -> None:
     agent = FakeAgent()
     client = TestClient(create_app(agent=agent))
@@ -61,6 +67,20 @@ def test_chat_delegates_to_agent_with_session_id() -> None:
     assert response.status_code == 200
     assert response.json()["pending_confirmation"] is True
     assert agent.calls == [("founder-1", "I want to learn about programs.")]
+
+
+def test_chat_replaces_an_empty_agent_reply() -> None:
+    client = TestClient(create_app(agent=EmptyReplyAgent()))
+
+    response = client.post(
+        "/chat",
+        json={"session_id": "empty-reply", "message": "Tell me about YTI."},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["reply"].strip()
+    assert "YTI focuses on healthcare" in response.json()["reply"]
+    assert "contact@ytincubator.com" in response.json()["reply"]
 
 
 def test_confirm_endpoint_passes_clear_approval_to_agent() -> None:

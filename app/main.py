@@ -1,9 +1,11 @@
 """FastAPI endpoints backed by the per-session LangGraph conversation."""
 
+import logging
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.agent import FounderAgent
+from app.agent import SAFE_FALLBACK, FounderAgent, build_verified_safe_reply
 from app.config import Settings, get_settings
 from app.models import (
     ChatRequest,
@@ -12,6 +14,13 @@ from app.models import (
     ConfirmationResponse,
 )
 from app.tools import LeadMailer
+
+logger = logging.getLogger(__name__)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s %(name)s: %(message)s",
+)
 
 ALLOWED_ORIGINS = ["http://localhost:5500"]
 
@@ -62,6 +71,20 @@ def create_app(
             agent_instance = get_agent()
             reply = agent_instance.run_chat(request.session_id, request.message)
             state = agent_instance.get_session_state(request.session_id)
+            if not isinstance(reply, str) or not reply.strip():
+                logger.warning("Empty /chat reply [reason=empty reply]")
+                reply = build_verified_safe_reply(state.get("turn_chunks", []))
+                if reply is None:
+                    logger.warning(
+                        "Empty /chat recovery used [path=generic fallback; "
+                        "reason=built safe reply failed]"
+                    )
+                    reply = SAFE_FALLBACK
+                else:
+                    logger.warning(
+                        "Empty /chat recovery used [path=built safe reply; "
+                        "reason=empty reply]"
+                    )
             pending = bool(
                 state.get("awaiting_confirmation")
                 or (state.get("consent_granted") and not state.get("email_sent"))

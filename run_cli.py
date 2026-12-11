@@ -3,6 +3,11 @@
 import logging
 import re
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s %(name)s: %(message)s",
+)
+
 from dotenv import load_dotenv
 
 load_dotenv()

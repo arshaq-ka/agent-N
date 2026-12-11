@@ -25,6 +25,7 @@ def _environment_values() -> dict[str, str]:
         "SMTP_PASSWORD": "smtp_password",
         "LEAD_EMAIL_TO": "lead_email_to",
         "DRY_RUN": "dry_run",
+        "DEBUG": "debug",
         "SMTP_PORT": "smtp_port",
         "SMTP_USE_TLS": "smtp_use_tls",
         "YTI_CONTACT_EMAIL": "yti_contact_email",
@@ -54,6 +55,7 @@ class Settings(BaseModel):
     smtp_password: str = ""
     lead_email_to: EmailStr
     dry_run: bool = True
+    debug: bool = False
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_use_tls: bool = True
     yti_contact_email: EmailStr

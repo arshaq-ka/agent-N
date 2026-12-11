@@ -4,10 +4,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 import pytest
 
-from app.agent import FACILITY_ALLOWLIST, PROGRAM_ALLOWLIST, FounderAgent
+from app.agent import (
+    FACILITY_ALLOWLIST,
+    PROGRAM_ALLOWLIST,
+    PROGRAM_OFFICIAL_NAMES,
+    FounderAgent,
+    SAFE_FALLBACK,
+)
 from app.config import Settings
 from app.tools import Lead
 
@@ -28,6 +34,48 @@ class ScriptedModel:
         self.calls.append(messages)
         script = self.scripts.pop(0)
         return script(messages) if callable(script) else script
+
+
+class ToolLoopModel:
+    """Request a tool on each bound call, then script the unbound final call."""
+
+    def __init__(self, *, tool_call_on_final: bool = False):
+        self.bound_calls = 0
+        self.final_calls = 0
+        self.tool_call_on_final = tool_call_on_final
+        self.unbound_messages: list[list[Any]] = []
+
+    def bind_tools(self, tools: list[Any]) -> "BoundToolLoopModel":
+        return BoundToolLoopModel(self)
+
+    def invoke(self, messages: list[Any]) -> AIMessage:
+        self.final_calls += 1
+        self.unbound_messages.append(messages)
+        if self.tool_call_on_final:
+            return tool_call(
+                "search_website",
+                {"query": "forbidden final search"},
+                f"final-{self.final_calls}",
+            )
+        return AIMessage(
+            content=(
+                "YTI focuses on healthcare, and the YTI team decides relevance. "
+                "Contact the YTI team for program details."
+            )
+        )
+
+
+class BoundToolLoopModel:
+    def __init__(self, owner: ToolLoopModel):
+        self.owner = owner
+
+    def invoke(self, messages: list[Any]) -> AIMessage:
+        self.owner.bound_calls += 1
+        return tool_call(
+            "search_website",
+            {"query": f"focused query {self.owner.bound_calls}"},
+            f"call-{self.owner.bound_calls}",
+        )
 
 
 def settings() -> Settings:
@@ -79,6 +127,17 @@ def test_greeting_is_natural_without_tools() -> None:
     )
 
 
+def test_empty_agent_reply_uses_verified_safe_reply() -> None:
+    agent = make_agent(ScriptedModel([AIMessage(content="")]))
+
+    reply = agent.run_chat("empty-reply", "Tell me about YTI.")
+
+    assert reply.strip()
+    assert "YTI focuses on healthcare" in reply
+    assert "contact@ytincubator.com" in reply
+    assert SAFE_FALLBACK not in reply
+
+
 def test_program_question_searches_and_grounds_answer() -> None:
     searches: list[tuple[str, int]] = []
     model = ScriptedModel(
@@ -108,6 +167,172 @@ def test_program_question_searches_and_grounds_answer() -> None:
     assert searches == [("BIRAC ETA", 6)]
     assert "early-stage healthcare prototyping" in reply
     assert "[BIRAC ETA](https://ytincubator.com/ETA.php)" in reply
+
+
+def test_program_official_names_and_sisfs_prerequisites_are_preserved() -> None:
+    expected_names = {
+        "BIRAC-NBM MedTech Facility",
+        "BIRAC SIIP (Social Innovation Immersion Program)",
+        "BIRAC ETA (Early Translation Accelerator)",
+        "Startup India Seed Fund Scheme (SISFS)",
+        "MSME Business Incubator",
+    }
+    assert set(PROGRAM_OFFICIAL_NAMES.values()) == expected_names
+
+    retrieved = (
+        "SISFS eligibility requires DPIIT recognition. A startup must be "
+        "incorporated within the last 2 years."
+    )
+    model = ScriptedModel(
+        [
+            tool_call("search_website", {"query": "SISFS eligibility"}),
+            AIMessage(
+                content=(
+                    "SISFS requires DPIIT recognition and incorporation within "
+                    "the last 2 years. The YTI team decides eligibility."
+                )
+            ),
+        ]
+    )
+    agent = make_agent(
+        model,
+        search_fn=lambda query, k: [
+            {
+                "text": retrieved,
+                "source_url": PROGRAM_ALLOWLIST["Startup India Seed Fund Scheme"],
+            }
+        ],
+    )
+
+    reply = agent.run_chat("sisfs-eligibility", "What does SISFS require?")
+
+    assert "DPIIT" in reply
+    assert "last 2 years" in reply
+
+
+def test_msme_incubator_reply_mentions_udyam_prerequisite() -> None:
+    retrieved = (
+        "Applicants must be Indian citizens with an MSME Udyam registration "
+        "number and Aadhar."
+    )
+    model = ScriptedModel(
+        [
+            tool_call("search_website", {"query": "MSME Business Incubator eligibility"}),
+            AIMessage(
+                content=(
+                    "MSME Business Incubator eligibility includes Indian citizens, "
+                    "an MSME Udyam registration number, and Aadhar. The YTI team "
+                    "decides eligibility."
+                )
+            ),
+        ]
+    )
+    agent = make_agent(
+        model,
+        search_fn=lambda query, k: [
+            {
+                "text": retrieved,
+                "source_url": PROGRAM_ALLOWLIST["MSME Business Incubator"],
+            }
+        ],
+    )
+
+    reply = agent.run_chat("msme-eligibility", "What does the MSME incubator require?")
+
+    assert "Udyam" in reply
+
+
+def test_final_reply_strips_html_and_converts_table_lines() -> None:
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content=(
+                    "### Summary\n"
+                    "| Status | Details |\n"
+                    "|---|---|\n"
+                    "| Ready | Check page |\n"
+                    "<br>Contact the YTI team for more information.\n"
+                    "---"
+                )
+            )
+        ]
+    )
+
+    reply = make_agent(model).run_chat("formatting", "Give me a summary.")
+
+    assert "|---" not in reply
+    assert "<br>" not in reply
+    assert "- Status: Details" in reply
+    assert "- Ready: Check page" in reply
+    assert "###" not in reply
+
+
+def test_invented_siip_expansion_is_corrected_to_official_name() -> None:
+    retrieved = (
+        "BIRAC SIIP (Social Innovation Immersion Program) supports social "
+        "innovation projects."
+    )
+    model = ScriptedModel(
+        [
+            tool_call("search_website", {"query": "SIIP"}),
+            AIMessage(
+                content=(
+                    "Startup India Innovation Program supports social innovation "
+                    "projects. The YTI team decides eligibility."
+                )
+            ),
+        ]
+    )
+    agent = make_agent(
+        model,
+        search_fn=lambda query, k: [
+            {
+                "text": retrieved,
+                "source_url": PROGRAM_ALLOWLIST["BIRAC SIIP"],
+            }
+        ],
+    )
+
+    reply = agent.run_chat("siip-official-name", "What is SIIP?")
+
+    assert "BIRAC SIIP (Social Innovation Immersion Program)" in reply
+    assert "Startup India Innovation Program" not in reply
+
+
+def test_unsupported_program_claim_is_removed_but_grounded_claim_is_kept() -> None:
+    retrieved = (
+        "BIRAC SIIP spans 18 months from a boot camp to product design "
+        "and prototyping."
+    )
+    model = ScriptedModel(
+        [
+            tool_call("search_website", {"query": "SIIP"}),
+            AIMessage(
+                content=(
+                    "SIIP gives a network of investors and business coaching. "
+                    "The program spans 18 months from a boot camp to product "
+                    "design and prototyping. I can help compare another YTI program."
+                )
+            ),
+        ]
+    )
+    agent = make_agent(
+        model,
+        search_fn=lambda query, k: [
+            {
+                "text": retrieved,
+                "source_url": PROGRAM_ALLOWLIST["BIRAC SIIP"],
+            }
+        ],
+    )
+
+    reply = agent.run_chat("siip-claim-check", "Tell me about SIIP.")
+
+    assert "network of investors" not in reply
+    assert (
+        "The program spans 18 months from a boot camp to product design "
+        "and prototyping."
+    ) in reply
 
 
 def test_location_question_searches_contact_text() -> None:
@@ -154,6 +379,97 @@ def test_program_list_tool_returns_all_five_programs() -> None:
     reply = make_agent(model).run_chat("programs", "What programs do you have?")
 
     assert all(name in reply for name in expected_names)
+
+
+def test_tool_limit_uses_unbound_fourth_call_for_normal_answer() -> None:
+    model = ToolLoopModel()
+    searches: list[str] = []
+    agent = FounderAgent(
+        settings(),
+        model=model,
+        search_fn=lambda query, k: searches.append(query) or [],
+    )
+
+    reply = agent.run_chat("tool-limit-final", "Tell me about my idea.")
+    state = agent.get_session_state("tool-limit-final")
+
+    assert model.bound_calls == 3
+    assert model.final_calls == 1
+    assert len(searches) == 3
+    assert state["tool_calls_this_turn"] <= 3
+    assert state["llm_calls_this_turn"] == 4
+    assert any(
+        isinstance(message, SystemMessage)
+        and "You have gathered enough information." in message.content
+        and "Do not request any more tools." in message.content
+        for message in model.unbound_messages[0]
+    )
+    assert "I'm not fully sure about that." not in reply
+    assert "Contact the YTI team for program details." in reply
+
+
+def test_tool_call_on_forced_final_uses_verified_safe_reply() -> None:
+    model = ToolLoopModel(tool_call_on_final=True)
+    retrieved_pages = [
+        {
+            "text": (
+                "A startup must have DPIIT recognition and be incorporated "
+                "within the last 2 years."
+            ),
+            "source_url": PROGRAM_ALLOWLIST["Startup India Seed Fund Scheme"],
+        },
+        {
+            "text": (
+                "Applicants must be Indian citizens with an MSME Udyam "
+                "registration number and Aadhar."
+            ),
+            "source_url": PROGRAM_ALLOWLIST["MSME Business Incubator"],
+        },
+    ]
+    agent = FounderAgent(
+        settings(),
+        model=model,
+        search_fn=lambda query, k: retrieved_pages,
+    )
+
+    reply = agent.run_chat("tool-limit-built-reply", "Tell me about my idea.")
+    state = agent.get_session_state("tool-limit-built-reply")
+
+    assert model.bound_calls == 3
+    assert model.final_calls == 1
+    assert state["tool_calls_this_turn"] <= 3
+    assert "YTI focuses on healthcare" in reply
+    assert "contact@ytincubator.com" in reply
+    assert "DPIIT recognition" in reply
+    assert "Udyam registration number" in reply
+    assert "₹" not in reply
+    assert SAFE_FALLBACK not in reply
+    for official_name in PROGRAM_OFFICIAL_NAMES.values():
+        assert official_name in reply
+    for url in PROGRAM_ALLOWLIST.values():
+        assert url in reply
+
+
+def test_duplicate_tool_call_uses_cached_result_without_counting_again() -> None:
+    searches: list[str] = []
+    model = ScriptedModel(
+        [
+            tool_call("search_website", {"query": "same focused query"}, "first"),
+            tool_call("search_website", {"query": "same focused query"}, "duplicate"),
+            AIMessage(content="This is a grounded reply. It uses cached results."),
+        ]
+    )
+    agent = FounderAgent(
+        settings(),
+        model=model,
+        search_fn=lambda query, k: searches.append(query) or [],
+    )
+
+    agent.run_chat("duplicate-tool-call", "Tell me about the result.")
+    state = agent.get_session_state("duplicate-tool-call")
+
+    assert searches == ["same focused query"]
+    assert state["tool_calls_this_turn"] == 1
 
 
 def test_facility_list_tool_returns_allowlisted_names_and_urls() -> None:
