@@ -3,6 +3,9 @@
 const API_URL = "http://localhost:8000";
 const SESSION_STORAGE_KEY = "yti-frontend-session-id";
 const MAX_MESSAGE_LENGTH = 1000;
+const REQUEST_ERROR_MESSAGE =
+  "Sorry, something went wrong. Please try again, or contact contact@ytincubator.com.";
+const REQUEST_TIMEOUT_MS = 60_000;
 
 const messages = document.querySelector("#messages");
 const composer = document.querySelector("#composer");
@@ -170,16 +173,6 @@ function addTypingIndicator() {
   return bubble;
 }
 
-function errorMessageFor(error, responseReceived) {
-  if (!responseReceived) {
-    return "Cannot reach the assistant. Please try again.";
-  }
-  if (error === "rate-limit") {
-    return "Too many requests, please wait a minute and try again.";
-  }
-  return "Something went wrong. Please try again or contact contact@ytincubator.com.";
-}
-
 async function sendMessage() {
   const message = input.value.trim();
   if (!message || waitingForReply || message.length > MAX_MESSAGE_LENGTH) {
@@ -192,35 +185,37 @@ async function sendMessage() {
   updateComposer();
   setWaiting(true);
   const typingBubble = addTypingIndicator();
-  let responseReceived = false;
-  let error = null;
+  let timeoutId;
 
   try {
+    const controller = new AbortController();
+    timeoutId = window.setTimeout(
+      () => controller.abort(),
+      REQUEST_TIMEOUT_MS,
+    );
     const response = await fetch(`${API_URL.replace(/\/+$/, "")}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, message }),
+      signal: controller.signal,
     });
-    responseReceived = true;
-    if (response.status === 429) {
-      error = "rate-limit";
-      throw new Error("rate-limit");
-    }
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
 
     const data = await response.json();
-    if (typeof data.reply !== "string") {
+    if (!data || typeof data.reply !== "string" || !data.reply.trim()) {
       throw new Error("Invalid chat response");
     }
     typingBubble.remove();
     addMessage(data.reply, "assistant");
-  } catch (requestError) {
-    error = error || requestError;
+  } catch {
     typingBubble.remove();
-    addMessage(errorMessageFor(error, responseReceived), "error");
+    addMessage(REQUEST_ERROR_MESSAGE, "error");
   } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
     setWaiting(false);
     updateComposer();
     input.focus();
